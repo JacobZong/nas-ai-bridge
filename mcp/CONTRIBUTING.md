@@ -75,7 +75,13 @@ Pass test runner flags after `--`, for example
 
 `__tests__/contract.test.ts` snapshots the tools, prompts, resource templates, capabilities, and instructions the server advertises. When you change any of them on purpose, regenerate the snapshot with `node --test --test-update-snapshots __tests__/contract.test.ts` (no `FS_*` variables set), and review the snapshot diff in your PR.
 
-CI runs the same checks as separate steps on Ubuntu and Windows, and the Ubuntu leg runs `npm run test:coverage` instead of `npm test`. Please run `npm run check` before you open a pull request.
+To test a tool's payload without the MCP wire, drive its `run` through `__tests__/tool-harness.ts` (see `__tests__/stat.test.ts`). Keep in-memory client tests for what the executor adds: response shape, deadlines, access grants, undo.
+
+CI runs the same checks as separate steps on Ubuntu, Windows and macOS,
+plus Ubuntu on Node 24, the lowest supported version (the other legs use the
+`.nvmrc` pin), and all four are required. The Ubuntu leg on the pinned Node
+runs `npm run test:coverage` instead of `npm test`. Please run `npm run check`
+before you open a pull request.
 
 ## Isolated capability lab
 
@@ -89,7 +95,7 @@ node --test --test-timeout=60000 __tests__/sandbox.test.ts
 The lab uses synthetic files in disposable temporary directories, an explicit
 `FS_ROOT_BOUNDARY`, a real stdio subprocess, and authenticated HTTP on a loopback
 ephemeral port. The test cleans up clients, servers, and fixtures after each scenario.
-It checks all 13 tools through a file lifecycle, compares previews and responses
+It checks all 14 tools through a file lifecycle, compares previews and responses
 with actual disk bytes, and exercises bounded concurrency and pagination.
 You do not need to share personal files or existing project directories with the server.
 
@@ -125,7 +131,7 @@ filesystem-mcp/
 ├── docs/                Configuration reference, ADRs, and design notes
 ├── examples/            Runnable example MCP clients
 ├── mcpb/manifest.json   Claude Desktop extension manifest
-├── scripts/             Release scripts (MCPB pack, Smithery publish)
+├── scripts/             Release scripts (MCPB pack, release-path checks)
 └── Dockerfile           Multi-stage Alpine build, non-root user
 ```
 
@@ -175,9 +181,7 @@ Don't change the version in `package.json`, `server.json`,
 `mcpb/manifest.json`, `.codex-plugin/plugin.json`, or
 `.cursor-plugin/plugin.json`. The Release workflow bumps them together.
 
-## Issues and the project board
+## Issues
 
 Issues are the work items, and pull requests link to them. The labels are
-bug, enhancement, maintenance, documentation, and blocked. Maintainers track
-work on a GitHub Project, and [docs/project-board.md](docs/project-board.md)
-describes its setup and triage workflow.
+bug, enhancement, maintenance, documentation, and blocked.

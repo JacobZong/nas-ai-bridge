@@ -3,14 +3,15 @@ import { ProtocolErrorCode } from '@modelcontextprotocol/server';
 
 import assert from 'node:assert/strict';
 import { mkdir, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { setTimeout } from 'node:timers/promises';
 
 import { buildFileResourceUri } from '../src/core/file-uri.ts';
-import { createWatcherRegistry } from '../src/core/watcher-registry.ts';
-import { createServer } from '../src/server.ts';
+import { createRuntimeState, createServer } from '../src/server.ts';
 import {
+  assertOneNotificationPerRound,
   cleanupTestRoot,
   createTestClientPair,
   createTestRoot,
@@ -18,6 +19,19 @@ import {
   waitForResourceUpdate,
   writeTestFile,
 } from './helpers.ts';
+
+describe('assertOneNotificationPerRound', () => {
+  it('accepts one notification, and two rounds a debounce apart', () => {
+    assertOneNotificationPerRound([10], 'one');
+    assertOneNotificationPerRound([10, 70], 'macOS split round');
+    assertOneNotificationPerRound([10, 30], 'two rounds pulled together by a client stall');
+  });
+
+  it('rejects two notifications in one round, and none at all', () => {
+    assert.throws(() => assertOneNotificationPerRound([10, 11], 'dup'), /one debounce round/);
+    assert.throws(() => assertOneNotificationPerRound([], 'silent'), /no notification/);
+  });
+});
 
 describe('Resource subscriptions round-trip', () => {
   let tmpDir: string;
@@ -41,8 +55,7 @@ describe('Resource subscriptions round-trip', () => {
     await pair.client.subscribeResource({ uri });
 
     // Trigger file modification
-    await writeFile(filePath, 'changed');
-    await waitForResourceUpdate(pair.client, uri);
+    await waitForResourceUpdate(pair.client, uri, () => writeFile(filePath, 'changed'));
 
     // Unsubscribe, then prove the silence with a fresh local handler (the
     // helper call above replaced any handler registered for the method).
@@ -61,13 +74,57 @@ describe('Resource subscriptions round-trip', () => {
     assert.strictEqual(received, undefined, 'Should not receive notification after unsubscribe');
   });
 
+  it('an unsubscribe sent before its subscribe settles leaves no subscription', async () => {
+    const filePath = await writeTestFile(tmpDir, 'race.txt', 'initial');
+    const uri = buildFileResourceUri(filePath);
+
+    const sub = pair.client.subscribeResource({ uri });
+    const unsub = pair.client.unsubscribeResource({ uri });
+    await Promise.all([sub, unsub]);
+
+    const notifications: string[] = [];
+    pair.client.setNotificationHandler('notifications/resources/updated', (n) => {
+      const u = (n.params as { uri: string }).uri;
+      if (u === uri) notifications.push(u);
+    });
+
+    await writeFile(filePath, 'updated');
+    await waitFor(() => notifications.length > 0, 300);
+
+    assert.strictEqual(notifications.length, 0);
+  });
+
+  it('waitForResourceUpdate counts an update that lands before its trigger settles', async () => {
+    const filePath = await writeTestFile(tmpDir, 'early.txt', 'initial');
+    const uri = buildFileResourceUri(filePath);
+    await pair.client.subscribeResource({ uri });
+    try {
+      // The update is sent 50 ms after the write; this trigger settles at 150 ms.
+      await waitForResourceUpdate(pair.client, uri, async () => {
+        await writeFile(filePath, 'changed');
+        await setTimeout(150);
+      });
+    } finally {
+      await pair.client.unsubscribeResource({ uri });
+    }
+  });
+
+  it('waitForResourceUpdate rejects with the trigger error at once', async () => {
+    const started = performance.now();
+    await assert.rejects(
+      waitForResourceUpdate(pair.client, 'file:///never', () => Promise.reject(new Error('boom'))),
+      { message: 'boom' },
+    );
+    assert.ok(performance.now() - started < 1000, 'must not wait out the timeout');
+  });
+
   it('a repeated subscribe is one subscription: one notification, released by one unsubscribe', async () => {
     const filePath = await writeTestFile(tmpDir, 'dup.txt', 'initial');
     const uri = buildFileResourceUri(filePath);
-    let count = 0;
+    const arrivals: number[] = [];
 
     pair.client.setNotificationHandler('notifications/resources/updated', () => {
-      count += 1;
+      arrivals.push(performance.now());
     });
 
     // Subscribing twice for one URI is the same subscription on the wire. A
@@ -77,16 +134,16 @@ describe('Resource subscriptions round-trip', () => {
     await pair.client.subscribeResource({ uri });
 
     await writeFile(filePath, 'changed');
-    await waitFor(() => count > 0, 2000);
-    // Settle past the 50ms debounce so a second sink would have fired by now.
+    await waitFor(() => arrivals.length > 0, 2000);
+    // Count rounds, not raw notifications: one write may legitimately span two.
     await setTimeout(200);
-    assert.strictEqual(count, 1, 'a doubled subscribe must not double the notifications');
+    assertOneNotificationPerRound(arrivals, 'a doubled subscribe');
 
-    count = 0;
+    const seen = arrivals.length;
     await pair.client.unsubscribeResource({ uri });
     await writeFile(filePath, 'changed-again');
     await setTimeout(300);
-    assert.strictEqual(count, 0, 'one unsubscribe must end a doubled subscription');
+    assert.strictEqual(arrivals.length, seen, 'one unsubscribe must end a doubled subscription');
   });
 
   it('unsubscribing a URI never subscribed does not drop another holder watcher', async () => {
@@ -146,23 +203,49 @@ describe('Resource subscriptions round-trip', () => {
 describe('createServer disposal on connection close', () => {
   it('closing a connected client releases the leases it held', async () => {
     const root = await createTestRoot();
-    const registry = createWatcherRegistry();
+    const state = createRuntimeState({ cliAllowedDirs: [root] });
     try {
-      const ctx = await createServer({ cliAllowedDirs: [root] }, { watcherRegistry: registry });
+      const ctx = await createServer({ cliAllowedDirs: [root] }, { state });
       const client = new Client({ name: 'dispose-test', version: '1.0.0' });
       const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
       await Promise.all([ctx.mcp.connect(serverTransport), client.connect(clientTransport)]);
 
       const uri = buildFileResourceUri(await writeTestFile(root, 'held.txt', 'x'));
       await client.subscribeResource({ uri });
-      assert.strictEqual(registry.hasWatcher(uri), true);
+      assert.strictEqual(state.watcherRegistry.hasWatcher(uri), true);
 
       await client.close();
-      assert.strictEqual(registry.hasWatcher(uri), false);
+      assert.strictEqual(state.watcherRegistry.hasWatcher(uri), false);
     } finally {
-      registry.destroy();
+      state.dispose();
       await cleanupTestRoot(root);
     }
+  });
+
+  it('injected state survives the instance closing', async () => {
+    const root = await createTestRoot();
+    const state = createRuntimeState({ cliAllowedDirs: [root] });
+    try {
+      const pageId = state.pageStore.create({ queryKey: 'q', items: [1] });
+      const ctx = await createServer({ cliAllowedDirs: [root] }, { state });
+      // Connected, so closing runs the onclose hook that disposes owned state.
+      const client = new Client({ name: 'dispose-test', version: '1.0.0' });
+      const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+      await Promise.all([ctx.mcp.connect(serverTransport), client.connect(clientTransport)]);
+      await client.close();
+      assert.deepStrictEqual(state.pageStore.read(pageId, 'q').items, [1]);
+    } finally {
+      state.dispose();
+      await cleanupTestRoot(root);
+    }
+  });
+
+  it('createRuntimeState dispose clears the page store', () => {
+    const state = createRuntimeState({ cliAllowedDirs: [tmpdir()] });
+    const pageId = state.pageStore.create({ queryKey: 'q', items: [1] });
+    state.dispose();
+    state.dispose(); // idempotent
+    assert.throws(() => state.pageStore.read(pageId, 'q'));
   });
 });
 
@@ -204,5 +287,31 @@ describe('Resource subscription guards', () => {
     for (const p of paths) await writeFile(p, 'changed');
     await waitFor(() => received !== undefined, 300);
     assert.strictEqual(received, undefined, 'no watcher may be attached to a refused file');
+  });
+
+  it('a revoked declared root sends no more change notices', async () => {
+    const declared = join(top, 'declared');
+    await mkdir(declared, { recursive: true });
+    const filePath = join(declared, 'w.txt');
+    await writeFile(filePath, 'a');
+    const uri = buildFileResourceUri(filePath);
+    const guard = pair.serverCtx.pathGuard;
+    assert.equal(await guard.replaceWorkspaceRoots([declared]), 1);
+    try {
+      await pair.client.subscribeResource({ uri });
+      await waitForResourceUpdate(pair.client, uri, () => writeFile(filePath, 'b'));
+
+      await guard.replaceWorkspaceRoots([]);
+      let received: string | undefined;
+      pair.client.setNotificationHandler('notifications/resources/updated', (n) => {
+        received = (n.params as { uri: string }).uri;
+      });
+      await writeFile(filePath, 'c');
+      await waitFor(() => received !== undefined, 300);
+      assert.strictEqual(received, undefined, 'no notice after the root is revoked');
+      await pair.client.unsubscribeResource({ uri });
+    } finally {
+      await guard.replaceWorkspaceRoots([]);
+    }
   });
 });

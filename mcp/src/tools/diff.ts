@@ -1,19 +1,18 @@
 import { basename } from 'node:path';
 
 import * as z from 'zod/v4';
-import { createTwoFilesPatch } from 'diff';
 
-import { DIFF_TIMEOUT_MS, diffStatsFromPatch } from '../core/diff.ts';
+import { DIFF_TIMEOUT_MS, twoFilesPatch } from '../core/diff.ts';
 import { ErrorCode, FsError } from '../core/errors.ts';
 import { PositiveInt, RequiredPath } from '../core/schema.ts';
 import { defineTool } from './define.ts';
 
 const DiffInputSchema = z.strictObject({
-  a: RequiredPath.describe('First file to compare'),
-  b: RequiredPath.describe('Second file to compare'),
+  a: RequiredPath.describe('Original file; its lines are the - side'),
+  b: RequiredPath.describe('Changed file; its lines are the + side'),
   context: PositiveInt.max(50)
     .default(3)
-    .describe('Number of context lines surrounding each change (default: 3)'),
+    .describe('Unchanged lines shown around each hunk; output size only'),
 });
 
 interface DiffOutput {
@@ -26,9 +25,16 @@ interface DiffOutput {
 export const DIFF = defineTool<typeof DiffInputSchema, DiffOutput>({
   name: 'diff',
   title: 'Diff',
-  description: 'Compare two text files and return a unified diff from a to b, like diff -u.',
+  description:
+    'Compare two text files and return a unified diff from a to b. Use when you need line differences between two files on disk. ' +
+    'Do not use it to find text across files; use `search_text` instead. ' +
+    'To preview your own pending change, use the dryRun option of the write tools. ' +
+    'Binary and non-UTF-8 files fail. ' +
+    'A file over the size limit fails with TOO_LARGE. So does a diff not done within 1 s, or a full diff queue; retry once, then `read` matching line ranges. ' +
+    'Returns ---/+++ headers (basenames) and @@ hunks; identical files give headers only.',
   input: DiffInputSchema,
   readOnlyHint: true,
+  deadline: true,
   progress: (args) => ({
     label: 'Diff',
     subject: basename(args.a),
@@ -37,35 +43,41 @@ export const DIFF = defineTool<typeof DiffInputSchema, DiffOutput>({
   run: async (args, ctx) => {
     const [{ validPath: validA, content: contentA }, { validPath: validB, content: contentB }] =
       await Promise.all([
-        ctx.fs.readEditableText(args.a, { signal: ctx.signal, tool: 'diff' }),
-        ctx.fs.readEditableText(args.b, { signal: ctx.signal, tool: 'diff' }),
+        ctx.fs.readNamedText(args.a, { signal: ctx.signal, tool: 'diff' }),
+        ctx.fs.readNamedText(args.b, { signal: ctx.signal, tool: 'diff' }),
       ]);
 
     // Synchronous Myers diff; `timeout` is the only thing that can stop it.
-    const diffText = createTwoFilesPatch(
+    const generated = await twoFilesPatch(
       basename(validA),
       basename(validB),
       contentA,
       contentB,
       'a',
       'b',
-      { context: args.context, timeout: DIFF_TIMEOUT_MS },
+      {
+        context: args.context,
+        timeout: DIFF_TIMEOUT_MS,
+      },
     );
-    if (diffText === undefined) {
+    if (generated === undefined) {
       throw new FsError(
         ErrorCode.TOO_LARGE,
-        `Diff not computed: the files differ in too many lines to diff within ${String(DIFF_TIMEOUT_MS)} ms. Compare smaller sections with read + startLine/endLine.`,
+        `Diff not computed: the files differ too much to diff within ${String(DIFF_TIMEOUT_MS)} ms, or the server is busy with other diffs. Retry once. If it fails again, compare smaller sections with read and startLine/endLine.`,
         args.a,
       );
     }
 
-    const { linesAdded, linesRemoved } = diffStatsFromPatch(diffText);
-
     // The text block is the one copy of the diff; a model reads that, and a
     // structured duplicate or a store entry would only ship the same bytes again.
     return {
-      structured: { a: validA, b: validB, linesAdded, linesRemoved },
-      text: diffText,
+      structured: {
+        a: validA,
+        b: validB,
+        linesAdded: generated.linesAdded,
+        linesRemoved: generated.linesRemoved,
+      },
+      text: generated.text,
     };
   },
 });

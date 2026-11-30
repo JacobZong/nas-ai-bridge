@@ -13,12 +13,11 @@ import { fileURLToPath } from 'node:url';
 
 import { formatUnknownErrorMessage, normalizeUnknownError } from '../core/errors.ts';
 import { Logger, voidSend } from '../core/observability.ts';
+import { MAX_OUTBOUND_RESULT_BYTES, MAX_STDIO_REQUEST_ID_BYTES } from '../core/outbound.ts';
 import type { ServerOptions } from '../core/path.ts';
-import { PathGuard } from '../core/path.ts';
-import { getMaxInboundMessageBytes, MAX_STDIO_REQUEST_ID_BYTES } from '../core/util.ts';
-import { createWatcherRegistry } from '../core/watcher-registry.ts';
+import { getMaxInboundMessageBytes } from '../core/util.ts';
 import type { FilesystemServerContext } from '../server.ts';
-import { createServer } from '../server.ts';
+import { createRuntimeState, createServer } from '../server.ts';
 import type { RuntimeConfig } from './shared.ts';
 import {
   jsonRpcError,
@@ -79,12 +78,17 @@ function cancelledRequestId(message: unknown): string | number | null {
  * Legacy-era only: push-style `roots/list` is deprecated (SEP-2577) and throws
  * on a 2026-07-28 connection, where clients pass paths as tool arguments and
  * the access-grant round-trip covers out-of-root paths instead. Every root
- * still passes `applyGrant`'s boundary and unsafe-path guards, so a client
+ * still passes the guard's boundary and unsafe-path checks, so a client
  * cannot root-declare its way into $HOME or past FS_ROOT_BOUNDARY — a refused
  * root is skipped and its paths fail closed at validateAccess like any other.
+ * The client's latest answer replaces its earlier declared roots (ADR-018);
+ * a failed `roots/list`, or an answer `isCurrent` reports stale, changes nothing.
  * sunset(SEP-2577): removal trigger in docs/adr/002-legacy-protocol-paths-sunset.md.
  */
-export async function seedRootsFromClient(ctx: FilesystemServerContext): Promise<number> {
+export async function seedRootsFromClient(
+  ctx: FilesystemServerContext,
+  isCurrent: () => boolean = () => true,
+): Promise<number> {
   let roots: readonly { uri: string }[];
   try {
     // eslint-disable-next-line @typescript-eslint/no-deprecated -- legacy-era-only; the modern era never reaches the hooks that call this.
@@ -95,23 +99,26 @@ export async function seedRootsFromClient(ctx: FilesystemServerContext): Promise
     Logger.debug('[Stdio] roots/list unavailable', { error: formatUnknownErrorMessage(err) });
     return 0;
   }
-  let granted = 0;
+  if (!isCurrent()) return 0; // a newer roots/list superseded this answer
+  const dirs: string[] = [];
   for (const root of roots) {
-    let dir: string;
     try {
-      dir = fileURLToPath(root.uri);
+      dirs.push(fileURLToPath(root.uri));
     } catch {
       continue; // not a file:// root
     }
-    try {
-      if (await ctx.pathGuard.applyGrant(dir, 'workspace')) granted += 1;
-      else Logger.debug('[Stdio] client root refused by grant policy', { dir });
-    } catch (err: unknown) {
-      Logger.debug('[Stdio] client root grant failed', {
-        dir,
-        error: formatUnknownErrorMessage(err),
-      });
-    }
+  }
+  let granted: number;
+  try {
+    granted = await ctx.pathGuard.replaceWorkspaceRoots(dirs, isCurrent);
+  } catch (err: unknown) {
+    Logger.debug('[Stdio] client roots replace failed', { error: formatUnknownErrorMessage(err) });
+    return 0;
+  }
+  if (granted < dirs.length) {
+    Logger.debug('[Stdio] client root refused by grant policy', {
+      refused: dirs.length - granted,
+    });
   }
   // No list-changed notification follows a grant. Allowed roots were once listed
   // as concrete resources, and are not any more: the file template's `list()`
@@ -145,20 +152,30 @@ export async function seedRootsFromClient(ctx: FilesystemServerContext): Promise
 export function startServer(options: ServerOptions, _config?: RuntimeConfig): StdioServerHandle {
   let closed = false;
   let activeCtx: FilesystemServerContext | undefined;
-  const pathGuard = new PathGuard(options);
+  // Per-connection roots/list sequence: only the latest answer applies (ADR-018).
+  let rootsSeq = 0;
+  // One state for the connection, outliving any instance built for it. The
+  // store reads `activeCtx` when it fires, like `sink` below, so it never pins
+  // a disposed instance. The guard and the registry (shared with the resource
+  // contract so a `resources/subscribe` and a `subscriptions/listen` naming the
+  // same URI reuse one watcher) are also used outside the instance.
+  const runtime = createRuntimeState(options, {
+    onResourcesChanged: () => {
+      voidSend(activeCtx?.mcp.server.sendResourceListChanged(), '[Stdio] resource list_changed');
+    },
+    // A tool hands out no result-store link that this connection's resources/read refuses.
+    maxReadResultBytes: MAX_OUTBOUND_RESULT_BYTES,
+  });
+  const { pathGuard, watcherRegistry: registry } = runtime;
   let pathGuardReady: Promise<void> | undefined;
   const ensurePathGuard = (): Promise<void> => {
     pathGuardReady ??= pathGuard.recomputeAllowedDirectories();
     return pathGuardReady;
   };
-  // Shared with the resource contract so a `resources/subscribe` and a
-  // `subscriptions/listen` naming the same URI reuse one watcher.
-  const registry = createWatcherRegistry();
   const factory: McpServerFactory = async ({ era }) => {
     await ensurePathGuard();
     const c = await createServer(options, {
-      watcherRegistry: registry,
-      pathGuard,
+      state: runtime,
       era,
       transport: 'stdio',
     });
@@ -175,14 +192,13 @@ export function startServer(options: ServerOptions, _config?: RuntimeConfig): St
     if (era === 'legacy') {
       // Fires when the client's `notifications/initialized` lands. Safe to own:
       // the SDK's only touchpoint is its own initialized handler reading it.
-      c.mcp.server.oninitialized = () => {
-        void seedRootsFromClient(c);
+      const seed = (): void => {
+        const seq = ++rootsSeq;
+        c.pathGuard.holdUntil(seedRootsFromClient(c, () => seq === rootsSeq));
       };
-      // Re-list and grant anything new. Grants are session-additive (R8): a
-      // root the client withdrew is not revoked mid-session.
-      c.mcp.server.setNotificationHandler('notifications/roots/list_changed', () => {
-        void seedRootsFromClient(c);
-      });
+      c.mcp.server.oninitialized = seed;
+      // Re-list; tool calls wait for it. Declared roots follow the client's latest answer (ADR-018).
+      c.mcp.server.setNotificationHandler('notifications/roots/list_changed', seed);
     }
     return c.mcp;
   };
@@ -222,7 +238,7 @@ export function startServer(options: ServerOptions, _config?: RuntimeConfig): St
     closed = true;
     for (const state of listens.values()) state.cancelled = true;
     listens.clear();
-    registry.destroy();
+    runtime.dispose();
     const ctx = activeCtx;
     activeCtx = undefined;
     // Both steps below are guarded separately, and for the same reason: this
@@ -265,7 +281,7 @@ export function startServer(options: ServerOptions, _config?: RuntimeConfig): St
       // the operator can do about it. The connection is already closing.
       if (message.includes('ReadBuffer exceeded maximum size')) {
         Logger.error(
-          `[Stdio] an inbound message exceeded ${String(getMaxInboundMessageBytes())} bytes (3 × FS_MAX_FILE_SIZE + 1 MiB); the connection is closed. Split the write into smaller calls or raise FS_MAX_FILE_SIZE.`,
+          `[Stdio] An inbound message exceeded ${String(getMaxInboundMessageBytes())} bytes (3 × FS_MAX_FILE_SIZE + 1 MiB), so the connection is closed. Split the write into smaller calls or raise FS_MAX_FILE_SIZE.`,
         );
       }
       Logger.error('[Stdio] serve error:', message);
@@ -292,11 +308,30 @@ export function startServer(options: ServerOptions, _config?: RuntimeConfig): St
   const deliver = wire.onmessage;
   if (!deliver) {
     throw new Error(
-      'serveStdio did not install a synchronous onmessage handler; the subscriptions/listen watcher gate cannot attach. This is an SDK contract change, not a configuration error.',
+      'serveStdio did not install a synchronous onmessage handler, so the subscriptions/listen watcher gate cannot attach. This is an SDK change, not a configuration error.',
     );
   }
   let gated = Promise.resolve();
   wire.onmessage = (message) => {
+    // A request reusing an open listen's ID would get a response under that ID,
+    // and the send wrapper above would release the listen's leases, leaving its
+    // stream open but silent. Refuse it through the unwrapped `send`, so the
+    // refusal itself releases nothing. Runs before the oversized check, whose
+    // reply goes through `wire.send`; an ID in `listens` already passed that
+    // check, so it is short enough to echo.
+    if ('method' in message && 'id' in message && listens.has(message.id)) {
+      send(
+        jsonRpcError(
+          ProtocolErrorCode.InvalidRequest,
+          `Request ID ${JSON.stringify(message.id)} is in use by an open subscriptions/listen. Use a fresh ID.`,
+          message.id,
+        ),
+      ).catch((error: unknown) => {
+        wire.onerror?.(normalizeUnknownError(error));
+      });
+      return;
+    }
+
     const oversized = oversizedEcho(message);
     if (oversized !== undefined) {
       // Never echo an oversized ID: it could overflow even a compact error. A
@@ -341,7 +376,7 @@ export function startServer(options: ServerOptions, _config?: RuntimeConfig): St
       return;
     }
     const id = jsonRpcRequestId(message);
-    if (id === null || listens.has(id)) {
+    if (id === null) {
       deliver(message);
       return;
     }

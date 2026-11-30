@@ -18,26 +18,26 @@ import {
   UriTemplate,
 } from '@modelcontextprotocol/server';
 
+import { pathToFileURL } from 'node:url';
+
+import { getMaxTextFileSize } from './core/config.ts';
 import type { FsError } from './core/errors.ts';
 import { ErrorCode, formatUnknownErrorMessage, isFsError } from './core/errors.ts';
 import {
   decodeFileUriPath,
   encodeFileUriPath,
+  extractFileUrlPath,
   extractPath,
+  FILE_URL_TEMPLATE,
   FILESYSTEM_FILE_URI_TEMPLATE,
 } from './core/file-uri.ts';
 import { GuardedFileSystem } from './core/fs.ts';
-import { Logger, voidSend } from './core/observability.ts';
+import { Logger, sanitizeLogField, voidSend } from './core/observability.ts';
+import { bytesOverMessageLimit, readFloorOver, refuseResourceRead } from './core/outbound.ts';
 import { suggestPaths } from './core/path-completer.ts';
 import type { PathGuard } from './core/path.ts';
 import type { ResourceStore } from './core/store.ts';
 import { entryReadResult } from './core/store.ts';
-import {
-  base64EncodedBytes,
-  getMaxTextFileSize,
-  jsonBytesOver,
-  MAX_OUTBOUND_RESULT_BYTES,
-} from './core/util.ts';
 import {
   createWatcherRegistry,
   MAX_WATCHERS,
@@ -166,6 +166,86 @@ function createInstructionsResource(options: ResourceRegistrationOptions): Resou
   };
 }
 
+/** Shared read body of the canonical file template and its file:// alias. */
+async function readWorkspaceFile(
+  options: ResourceRegistrationOptions,
+  uri: URL,
+  rawPath: string | undefined,
+  ctx: ServerContext,
+): Promise<ReadResourceResult> {
+  if (rawPath === undefined) {
+    throw new ProtocolError(
+      ProtocolErrorCode.InvalidParams,
+      'Malformed file URI: not a local path or not valid percent-encoding',
+    );
+  }
+  const fs = new GuardedFileSystem(options.pathGuard);
+  const readResult = await fs.read(rawPath, {
+    binary: 'raw',
+    signal: ctx.mcpReq.signal,
+    // Text encodes to at least its own bytes and base64 to 4/3 of them, so
+    // a file over stdio's limit is refused once classified, before its body
+    // is read. One past the file size limit is left to read, whose refusal
+    // names that limit: HTTP would not serve it either.
+    beforeBody: ({ stats, kind }) => {
+      if (options.transport !== 'stdio' || stats.size > getMaxTextFileSize()) return;
+      const floor = readFloorOver(options.transport, stats.size, kind !== 'text');
+      if (floor !== undefined) throw refuseResourceRead(floor, true);
+    },
+  });
+  // UTF-16 and other non-UTF-8 text are binary here: served as bytes, never lossy text.
+  const isBinary = readResult.kind !== 'text';
+  if (isBinary && options.transport === 'stdio') {
+    // The body may have grown past what beforeBody saw.
+    const floor = readFloorOver(options.transport, readResult.content.length, true);
+    if (floor !== undefined) throw refuseResourceRead(floor, true);
+  }
+
+  return {
+    contents: [
+      {
+        uri: uri.href,
+        mimeType: readResult.mimeType || 'application/octet-stream',
+        ...(isBinary
+          ? { blob: readResult.content.toString('base64') }
+          : { text: readResult.content.toString('utf-8') }),
+      },
+    ],
+  };
+}
+
+function createFileUrlResource(options: ResourceRegistrationOptions): ResourceContract {
+  return {
+    name: 'filesystem-mcp-file-url',
+    title: 'Workspace File (file URL)',
+    description:
+      'Read a workspace file by its file:// URL. Read-only alias of filesystem-mcp://file/; subscribe on that scheme.',
+    uriTemplate: FILE_URL_TEMPLATE,
+    annotations: { audience: ['assistant'], priority: 0.8 },
+    cacheHint: { cacheScope: options.cacheScope ?? 'public', ttlMs: 5_000 },
+    async read(uri, _variables, ctx: ServerContext) {
+      ctx.mcpReq.signal.throwIfAborted();
+      return readWorkspaceFile(options, uri, extractFileUrlPath(uri.href), ctx);
+    },
+    complete: {
+      // Values are URL paths (`/C:/…` on Windows), so `file://` + value is a
+      // valid `file:///` URL; the partial is decoded the same way a read is.
+      path: async (value) => {
+        const suggestions = await suggestPaths(
+          options.pathGuard,
+          extractFileUrlPath(`file://${value}`) ?? value,
+        );
+        return (
+          suggestions
+            .map((p) => pathToFileURL(p).href.slice('file://'.length))
+            // UNC paths yield `host/share/...` (no leading `/`) and are not addressable through the file:// alias.
+            .filter((v) => v.startsWith('/'))
+        );
+      },
+    },
+  };
+}
+
 // ═══════════════════════════════════════════════════════════════
 // filesystem
 // ═══════════════════════════════════════════════════════════════
@@ -190,11 +270,18 @@ function createFilesystemResource(options: ResourceRegistrationOptions): Subscri
   // could release only once — on the shared modern registry that orphan lease
   // pinned a watcher until process shutdown.
   const inflight = new Map<string, Promise<boolean | undefined>>();
+  // URIs whose in-flight subscribe was unsubscribed before it settled: the
+  // lease it is about to take is given back instead of kept.
+  const cancelled = new Set<string>();
+  // Active subscription callback controllers, to disable notifications once unsubscribed
+  // even if another subscriber's lease keeps the underlying watcher alive.
+  const activeCallbacks = new Map<string, { disable: () => void }>();
 
   return {
     name: 'filesystem-mcp-file',
     title: 'Workspace File',
-    description: 'Read a file from the workspace. Subscribe to get updates when the file changes.',
+    description:
+      'Read a file from the workspace. Subscribe to get updates when it changes. A directory URI can be subscribed (direct children only on Linux) but not read: use the list tool for its entries.',
     uriTemplate: FILESYSTEM_FILE_URI_TEMPLATE,
     annotations: { audience: ['assistant'], priority: 0.8 },
     // Without this the SDK falls back to its conservative `{ ttlMs: 0,
@@ -218,43 +305,7 @@ function createFilesystemResource(options: ResourceRegistrationOptions): Subscri
       // no fallback to it here, or the two branches would validate different
       // strings. extractPath only fails past the template match on undecodable
       // percent-encoding, which is the caller's malformed URI.
-      const rawPath = extractPath(uri.href);
-      if (rawPath === undefined) {
-        throw new ProtocolError(
-          ProtocolErrorCode.InvalidParams,
-          'Malformed file URI: path is not valid percent-encoding',
-        );
-      }
-      await options.pathGuard.validateExistingPath(rawPath);
-      const fs = new GuardedFileSystem(options.pathGuard);
-      const stdio = options.transport === 'stdio';
-      if (stdio) {
-        // Text encodes to at least its own bytes and base64 to 4/3 of them,
-        // so a file over the limit is refused before it is read. One past the
-        // file size limit is left to readRaw, whose refusal names that limit:
-        // HTTP would not serve it either.
-        const { stats } = await fs.stat(rawPath, { signal: ctx.mcpReq.signal });
-        if (stats.size > MAX_OUTBOUND_RESULT_BYTES && stats.size <= getMaxTextFileSize()) {
-          throw tooLargeForStdio(stats.size, true);
-        }
-      }
-      const readResult = await fs.readRaw(rawPath, { signal: ctx.mcpReq.signal });
-      if (stdio && readResult.isBinary) {
-        const base64Bytes = base64EncodedBytes(readResult.content.length);
-        if (base64Bytes > MAX_OUTBOUND_RESULT_BYTES) throw tooLargeForStdio(base64Bytes, true);
-      }
-
-      return {
-        contents: [
-          {
-            uri: uri.href,
-            mimeType: readResult.mimeType || 'application/octet-stream',
-            ...(readResult.isBinary
-              ? { blob: readResult.content.toString('base64') }
-              : { text: readResult.content.toString('utf-8') }),
-          },
-        ],
-      };
+      return readWorkspaceFile(options, uri, extractPath(uri.href), ctx);
     },
 
     complete: {
@@ -277,19 +328,40 @@ function createFilesystemResource(options: ResourceRegistrationOptions): Subscri
       if (leasedUris.has(uri)) {
         if (registry.hasWatcher(uri)) return undefined;
         leasedUris.delete(uri);
+        activeCallbacks.get(uri)?.disable();
+        activeCallbacks.delete(uri);
         registry.release(uri);
       }
       // A subscribe for this URI is mid-acquire: share its outcome instead of
       // taking a second lease the lease set cannot represent.
       const pending = inflight.get(uri);
-      if (pending) return pending;
+      if (pending) {
+        // A fresh subscribe outranks an unsubscribe that came before it.
+        cancelled.delete(uri);
+        return pending;
+      }
+
+      let active = true;
+      const disable = () => {
+        active = false;
+      };
+      const guardedNotify = (notifiedUri: string): void => {
+        if (!active) return;
+        notify(notifiedUri);
+      };
 
       const acquire = async (): Promise<boolean | undefined> => {
-        const result = await registry.acquire(options.pathGuard, uri, notify, {
+        const result = await registry.acquire(options.pathGuard, uri, guardedNotify, {
           markSubscribe: true,
         });
         if (result.ok) {
+          if (cancelled.delete(uri)) {
+            disable();
+            registry.release(uri);
+            return undefined;
+          }
           leasedUris.add(uri);
+          activeCallbacks.set(uri, { disable });
           return undefined;
         }
 
@@ -303,7 +375,7 @@ function createFilesystemResource(options: ResourceRegistrationOptions): Subscri
           }
           if (isFsError(err)) throw fsErrorToProtocolError(err);
           Logger.warn(
-            `Unexpected error validating path for watcher ${uri}: ${formatUnknownErrorMessage(err)}`,
+            `Unexpected error validating path for watcher ${sanitizeLogField(uri, 256)}: ${formatUnknownErrorMessage(err)}`,
           );
           throw err;
         }
@@ -315,14 +387,24 @@ function createFilesystemResource(options: ResourceRegistrationOptions): Subscri
         return false;
       };
 
-      const promise = acquire().finally(() => inflight.delete(uri));
+      const promise = acquire().finally(() => {
+        inflight.delete(uri);
+        cancelled.delete(uri);
+      });
       inflight.set(uri, promise);
       return promise;
     },
 
     unsubscribe(uri) {
+      // Mid-subscribe: no lease exists yet, so mark it for release on arrival.
+      if (inflight.has(uri) && !leasedUris.has(uri)) {
+        cancelled.add(uri);
+        return;
+      }
       // Only release a lease this connection actually took.
       if (!leasedUris.delete(uri)) return;
+      activeCallbacks.get(uri)?.disable();
+      activeCallbacks.delete(uri);
       registry.release(uri);
     },
 
@@ -331,6 +413,8 @@ function createFilesystemResource(options: ResourceRegistrationOptions): Subscri
       // the shared (modern) registry nothing else would ever end these leases.
       for (const uri of leasedUris) registry.release(uri);
       leasedUris.clear();
+      for (const entry of activeCallbacks.values()) entry.disable();
+      activeCallbacks.clear();
       if (ownsRegistry) registry.destroy();
     },
   };
@@ -345,7 +429,7 @@ function createResultResource(options: ResourceRegistrationOptions): ResourceCon
     name: 'filesystem-mcp-result',
     title: 'Cached Tool Result',
     description:
-      'Ephemeral cached tool output. Listed via resources/list; entries expire after the cache TTL.',
+      'Cached tool output, listed in resources/list. Entries expire after the cache TTL.',
     mimeType: 'application/json',
     uriTemplate: 'filesystem-mcp://result/{id}',
     annotations: { audience: ['assistant'], priority: 0.3 },
@@ -391,7 +475,7 @@ function createResultResource(options: ResourceRegistrationOptions): ResourceCon
         if (isFsError(err) && err.code === ErrorCode.NOT_FOUND) {
           throw new ResourceNotFoundError(
             uri.toString(),
-            'Cached result not found or expired. Re-run the tool to regenerate.',
+            'Cached result not found or expired. Run the tool again.',
           );
         }
         throw err;
@@ -409,11 +493,12 @@ function createResultResource(options: ResourceRegistrationOptions): ResourceCon
 // wire its subscribe handlers from the same list it registers.
 export function getResourceContracts(
   options: ResourceRegistrationOptions,
-): readonly [ResourceContract, ResourceContract, SubscribableContract] {
+): readonly [ResourceContract, ResourceContract, SubscribableContract, ResourceContract] {
   return [
     createInstructionsResource(options),
     createResultResource(options),
     createFilesystemResource(options),
+    createFileUrlResource(options),
   ];
 }
 
@@ -437,28 +522,13 @@ function fsErrorToProtocolError(error: FsError): ProtocolError {
   });
 }
 
-/**
- * The refusal for a result stdio's fixed-size reader cannot carry. `atLeast`
- * when `bytes` is a lower bound known before the result was encoded.
- */
-function tooLargeForStdio(bytes: number, atLeast = false): ProtocolError {
-  const suggestion = 'Read smaller slices/pages with tools, or connect over HTTP.';
-  return new ProtocolError(
-    ProtocolErrorCode.InvalidParams,
-    `Resource result too large to return (${atLeast ? 'at least ' : ''}${String(bytes)} bytes once JSON-encoded, over the ${String(MAX_OUTBOUND_RESULT_BYTES)}-byte stdio message limit). ${suggestion}`,
-    { code: ErrorCode.TOO_LARGE, suggestion },
-  );
-}
-
 function wrapRead(contract: ResourceContract, transport: ResourceRegistrationOptions['transport']) {
   return async (uri: URL, variables: Record<string, string | string[]>, ctx: ServerContext) => {
     try {
       const result = await contract.read(uri, variables, ctx);
-      if (transport === 'stdio') {
-        // Cache/file bytes exclude outer JSON escaping and binary base64.
-        const encodedBytes = jsonBytesOver(result, MAX_OUTBOUND_RESULT_BYTES);
-        if (encodedBytes !== undefined) throw tooLargeForStdio(encodedBytes);
-      }
+      // Cache/file bytes exclude outer JSON escaping and binary base64.
+      const encodedBytes = bytesOverMessageLimit(transport, result);
+      if (encodedBytes !== undefined) throw refuseResourceRead(encodedBytes);
       return result;
     } catch (error) {
       // The SDK brands ProtocolError with `static [Symbol.hasInstance]`, so this
@@ -566,7 +636,7 @@ export function registerResources(deps: ResourceRegistrarDeps): { dispose(): voi
           if (resourceContracts.some((contract) => owns(contract, uri))) {
             throw new ProtocolError(
               ProtocolErrorCode.InvalidParams,
-              `Resource ${uri} does not support subscriptions; only ${FILESYSTEM_FILE_URI_TEMPLATE} does. Read it again for the current contents.`,
+              `Resource ${uri} does not support subscriptions. Only ${FILESYSTEM_FILE_URI_TEMPLATE} does. Read it again for the current contents.`,
             );
           }
           throw new ResourceNotFoundError(uri, `Resource not found: ${uri}`);
@@ -577,7 +647,7 @@ export function registerResources(deps: ResourceRegistrarDeps): { dispose(): voi
           // actionable cause.
           throw new ProtocolError(
             ProtocolErrorCode.InternalError,
-            `Subscription rejected: no watcher attached (watcher limit ${MAX_WATCHERS} reached, or fs.watch failed to start).`,
+            `Subscription rejected: the watcher limit of ${MAX_WATCHERS} was reached, or fs.watch failed to start.`,
           );
         }
         return {};

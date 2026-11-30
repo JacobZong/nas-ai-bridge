@@ -1,3 +1,5 @@
+import type { ElicitResult } from '@modelcontextprotocol/client';
+
 import assert from 'node:assert/strict';
 import { access, lstat, mkdir, readdir, readFile, rename, rm, symlink } from 'node:fs/promises';
 import { basename, join } from 'node:path';
@@ -8,7 +10,6 @@ import {
   cleanupTestRoot,
   createElicitationClientPair,
   createTestRoot,
-  firstTextBlock,
   trySymlink,
   withBoundary,
   writeTestFile,
@@ -52,6 +53,111 @@ async function deleteAnsweringByName(
 }
 
 describe('Mutation regressions', () => {
+  for (const action of ['decline', 'cancel'] as const) {
+    it(`a ${action === 'decline' ? 'declined' : 'dismissed'} access grant ends CANCELLED, not isError, unless some path can run`, async () => {
+      const root = await createTestRoot();
+      try {
+        await withBoundary(root, async () => {
+          const allowed = join(root, 'allowed');
+          const inside = await writeTestFile(root, 'allowed/in.txt', 'in');
+          const outside = await writeTestFile(root, 'outside/file.txt', 'outside');
+          const pair = await createElicitationClientPair([allowed], () => ({ action }));
+          try {
+            const alone = await pair.client.callTool({
+              name: 'delete',
+              arguments: { paths: [outside] },
+            });
+            assert.notStrictEqual(alone.isError, true, JSON.stringify(alone));
+            const text = JSON.stringify(alone.content);
+            assert.match(text, /CANCELLED/u);
+            assert.match(text, action === 'decline' ? /declined by the user/u : /dismissed/u);
+            await access(outside);
+
+            // A path that can run keeps the batch going; the outside one is
+            // denied with the answer, not with advice to get a grant.
+            const mixed = await pair.client.callTool({
+              name: 'delete',
+              arguments: { paths: [inside, outside] },
+            });
+            const mixedText = JSON.stringify(mixed);
+            assert.match(mixedText, action === 'decline' ? /declined by the user/u : /dismissed/u);
+            assert.doesNotMatch(mixedText, /accepted grant/u);
+            await assert.rejects(access(inside), { code: 'ENOENT' });
+            await access(outside);
+          } finally {
+            await pair.close();
+          }
+        });
+      } finally {
+        await cleanupTestRoot(root);
+      }
+    });
+  }
+
+  const multiAnswers: { name: string; answer: ElicitResult; expect: RegExp }[] = [
+    { name: 'declined', answer: { action: 'decline' }, expect: /declined by the user/u },
+    {
+      name: 'answered with nothing ticked',
+      answer: { action: 'accept', content: { choice: [] } },
+      expect: /left unselected by the user/u,
+    },
+  ];
+  for (const { name, answer, expect } of multiAnswers) {
+    it(`a multi-folder grant ${name} ends CANCELLED with that answer`, async () => {
+      const root = await createTestRoot();
+      try {
+        await withBoundary(root, async () => {
+          const a = await writeTestFile(root, 'outsideA/a.txt', 'a');
+          const b = await writeTestFile(root, 'outsideB/b.txt', 'b');
+          const pair = await createElicitationClientPair([join(root, 'allowed')], () => answer);
+          try {
+            const result = await pair.client.callTool({
+              name: 'delete',
+              arguments: { paths: [a, b] },
+            });
+            assert.notStrictEqual(result.isError, true, JSON.stringify(result));
+            assert.match(JSON.stringify(result.content), expect);
+            await access(a);
+            await access(b);
+          } finally {
+            await pair.close();
+          }
+        });
+      } finally {
+        await cleanupTestRoot(root);
+      }
+    });
+  }
+
+  it('a folder left unticked in a multi-folder grant is denied with that answer, the ticked one runs', async () => {
+    const root = await createTestRoot();
+    try {
+      await withBoundary(root, async () => {
+        const a = await writeTestFile(root, 'outsideA/a.txt', 'a');
+        const b = await writeTestFile(root, 'outsideB/b.txt', 'b');
+        const pair = await createElicitationClientPair([join(root, 'allowed')], () => ({
+          action: 'accept',
+          content: { choice: [join(root, 'outsideA')] },
+        }));
+        try {
+          const result = await pair.client.callTool({
+            name: 'delete',
+            arguments: { paths: [a, b] },
+          });
+          const text = JSON.stringify(result);
+          assert.match(text, /left unselected by the user/u);
+          assert.doesNotMatch(text, /accepted grant/u);
+          await assert.rejects(access(a), { code: 'ENOENT' });
+          await access(b);
+        } finally {
+          await pair.close();
+        }
+      });
+    } finally {
+      await cleanupTestRoot(root);
+    }
+  });
+
   it('delete binds its own identity after an access-grant round', async () => {
     const root = await createTestRoot();
     try {
@@ -99,13 +205,15 @@ describe('Mutation regressions', () => {
             let prompts = 0;
             pair = await createElicitationClientPair([root], async () => {
               prompts++;
-              await rename(dir, original);
-              if (replacement === 'file') {
-                await writeTestFile(root, 'target', 'replacement');
-              } else {
-                await mkdir(dir);
-                if (replacement === 'nonempty directory') {
-                  await writeTestFile(root, 'target/child.txt', 'replacement');
+              if (prompts === 1) {
+                await rename(dir, original);
+                if (replacement === 'file') {
+                  await writeTestFile(root, 'target', 'replacement');
+                } else {
+                  await mkdir(dir);
+                  if (replacement === 'nonempty directory') {
+                    await writeTestFile(root, 'target/child.txt', 'replacement');
+                  }
                 }
               }
               return { action: 'accept', content: { choice } };
@@ -114,7 +222,8 @@ describe('Mutation regressions', () => {
               name: 'delete',
               arguments: { paths: batch ? [unrelated, dir] : [dir], recursive: true },
             });
-            assert.strictEqual(prompts, 1);
+            // The replacement is asked about again; the answer then applies to it.
+            assert.strictEqual(prompts, 2);
             const meta = result._meta as {
               results: {
                 path: string;
@@ -123,24 +232,19 @@ describe('Mutation regressions', () => {
               }[];
               summary: { total: number; succeeded: number; failed: number };
             };
-            const failed = choice === 'delete' ? 1 : 0;
             assert.deepStrictEqual(meta.summary, {
               total: batch ? 2 : 1,
-              succeeded: (batch ? 2 : 1) - failed,
-              failed,
+              succeeded: batch ? 2 : 1,
+              failed: 0,
             });
+            assert.notStrictEqual(result.isError, true);
             const target = meta.results.find((entry) => entry.path === normalizePath(dir));
             assert.ok(target);
-            if (choice === 'delete') {
-              assert.strictEqual(target.error?.code, 'INVALID_INPUT');
-              assert.match(target.error.message, /identity/);
-              if (!batch) assert.strictEqual(result.isError, true);
-            } else {
-              assert.deepStrictEqual(target.value, { deleted: false });
-              assert.notStrictEqual(result.isError, true);
-            }
+            assert.deepStrictEqual(target.value, { deleted: choice === 'delete' });
             assert.strictEqual(await readFile(join(original, 'child.txt'), 'utf8'), 'original');
-            if (replacement === 'file') {
+            if (choice === 'delete') {
+              await assert.rejects(access(dir), { code: 'ENOENT' });
+            } else if (replacement === 'file') {
               assert.strictEqual(await readFile(dir, 'utf8'), 'replacement');
             } else if (replacement === 'nonempty directory') {
               assert.strictEqual(await readFile(join(dir, 'child.txt'), 'utf8'), 'replacement');
@@ -159,7 +263,7 @@ describe('Mutation regressions', () => {
   }
 
   for (const change of ['remove pending directory', 'add pending directory']) {
-    it(`delete fails closed before unrelated mutations when confirmation paths change: ${change}`, async () => {
+    it(`delete re-plans when confirmation paths change: ${change}`, async () => {
       const root = await createTestRoot();
       let pair: Awaited<ReturnType<typeof createElicitationClientPair>> | undefined;
       try {
@@ -168,9 +272,13 @@ describe('Mutation regressions', () => {
         await writeTestFile(root, 'target/child.txt', 'original');
         await mkdir(other);
         const unrelated = await writeTestFile(root, 'unrelated.txt', 'unrelated');
+        let prompts = 0;
         pair = await createElicitationClientPair([root], async () => {
-          if (change === 'remove pending directory') await rename(dir, join(root, 'original'));
-          else await writeTestFile(root, 'other/child.txt', 'new pending');
+          prompts++;
+          if (prompts === 1) {
+            if (change === 'remove pending directory') await rename(dir, join(root, 'original'));
+            else await writeTestFile(root, 'other/child.txt', 'new pending');
+          }
           return { action: 'accept', content: { choice: 'delete' } };
         });
         const result = await pair.client.callTool({
@@ -181,12 +289,20 @@ describe('Mutation regressions', () => {
             ignoreIfNotExists: true,
           },
         });
-        assert.strictEqual(result.isError, true, JSON.stringify(result));
-        assert.match(JSON.stringify(result), /confirmation does not match/);
-        assert.strictEqual(await readFile(unrelated, 'utf8'), 'unrelated');
-        await access(other);
-        const original = change === 'remove pending directory' ? join(root, 'original') : dir;
-        assert.strictEqual(await readFile(join(original, 'child.txt'), 'utf8'), 'original');
+        assert.notStrictEqual(result.isError, true, JSON.stringify(result));
+        await assert.rejects(access(other), { code: 'ENOENT' });
+        await assert.rejects(access(unrelated), { code: 'ENOENT' });
+        if (change === 'remove pending directory') {
+          assert.strictEqual(prompts, 1);
+          assert.strictEqual(
+            await readFile(join(root, 'original', 'child.txt'), 'utf8'),
+            'original',
+          );
+        } else {
+          // One prompt per pending entry: target, then target and other re-prompted together.
+          assert.strictEqual(prompts, 3);
+          await assert.rejects(access(dir), { code: 'ENOENT' });
+        }
       } finally {
         await pair?.close();
         await cleanupTestRoot(root);
@@ -235,7 +351,7 @@ describe('Mutation regressions', () => {
     }
   }
 
-  it('delete keeps a symlink that replaced a confirmed directory during confirmation', async (t) => {
+  it('delete asks again about a symlink that replaced a confirmed directory and removes only the link', async (t) => {
     const root = await createTestRoot();
     try {
       const d1 = join(root, 'd1');
@@ -258,24 +374,24 @@ describe('Mutation regressions', () => {
           await rename(staged, d2);
         },
       );
-      assert.strictEqual(prompts, 2);
+      // Two prompts for d1 and d2, then both again: the swapped d2 re-prompts the set.
+      assert.strictEqual(prompts, 4);
       assert.notStrictEqual(result.isError, true, JSON.stringify(result));
-      assert.deepStrictEqual(meta.summary, { total: 2, succeeded: 1, failed: 1 });
+      assert.deepStrictEqual(meta.summary, { total: 2, succeeded: 2, failed: 0 });
       assert.deepStrictEqual(meta.results[0], {
         path: normalizePath(d1),
         value: { deleted: true },
       });
-      assert.strictEqual(meta.results[1]?.error?.code, 'INVALID_INPUT');
-      assert.match(meta.results[1]?.error?.message ?? '', /identity/);
+      assert.deepStrictEqual(meta.results[1]?.value, { deleted: true });
       await assert.rejects(access(d1), { code: 'ENOENT' });
-      assert.strictEqual((await lstat(d2)).isSymbolicLink(), true);
+      await assert.rejects(lstat(d2), { code: 'ENOENT' });
       assert.strictEqual(await readFile(join(root, 'kept', 'x'), 'utf8'), 'link target');
     } finally {
       await cleanupTestRoot(root);
     }
   });
 
-  it('delete still rejects a retry whose confirmed directory matches no request entry', async (t) => {
+  it('delete re-plans a retry whose confirmed directory matches no request entry', async (t) => {
     const root = await createTestRoot();
     try {
       await writeTestFile(root, 'real/d2/x', 'confirmed');
@@ -295,14 +411,12 @@ describe('Mutation regressions', () => {
           await symlink(join(root, 'other'), link, 'junction');
         },
       );
+      // The confirmed directory left the plan; the file the path now names
+      // needs no confirmation, exactly as on a fresh call.
       assert.strictEqual(prompts, 1);
-      assert.strictEqual(result.isError, true, JSON.stringify(result));
-      assert.match(
-        firstTextBlock(result).text ?? '',
-        /delete: confirmation does not match the requested paths/,
-      );
+      assert.notStrictEqual(result.isError, true, JSON.stringify(result));
       assert.strictEqual(await readFile(join(root, 'real', 'd2', 'x'), 'utf8'), 'confirmed');
-      assert.strictEqual(await readFile(join(root, 'other', 'd2'), 'utf8'), 'never confirmed');
+      await assert.rejects(access(join(root, 'other', 'd2')), { code: 'ENOENT' });
     } finally {
       await cleanupTestRoot(root);
     }
@@ -406,7 +520,7 @@ describe('Pending confirmation outcomes', () => {
       name: 'create',
       accept: 'overwrite',
       args: (root: string) => ({ files: [{ path: join(root, 'dst.txt'), content: 'new' }] }),
-      refused: /create cancelled: overwrite of .*dst\.txt.* was (declined|dismissed) by the user/,
+      refused: /create cancelled: approval for .*dst\.txt.* was (declined|dismissed) by the user/,
       applied: async (root: string) => (await readFile(join(root, 'dst.txt'), 'utf8')) === 'new',
     },
     {
@@ -415,7 +529,7 @@ describe('Pending confirmation outcomes', () => {
       args: (root: string) => ({
         moves: [{ source: join(root, 'src.txt'), destination: join(root, 'dst.txt') }],
       }),
-      refused: /Move cancelled: overwrite of .*dst\.txt.* was (declined|dismissed) by the user/,
+      refused: /Move cancelled: approval for .*dst\.txt.* was (declined|dismissed) by the user/,
       applied: async (root: string) => (await readFile(join(root, 'dst.txt'), 'utf8')) === 'src',
     },
     {
@@ -425,14 +539,14 @@ describe('Pending confirmation outcomes', () => {
         moves: [{ source: join(root, 'src.txt'), destination: join(root, 'dst.txt') }],
         copy: true,
       }),
-      refused: /Copy cancelled: overwrite of .*dst\.txt.* was (declined|dismissed) by the user/,
+      refused: /Copy cancelled: approval for .*dst\.txt.* was (declined|dismissed) by the user/,
       applied: async (root: string) => (await readFile(join(root, 'dst.txt'), 'utf8')) === 'src',
     },
     {
       name: 'delete',
       accept: 'delete',
       args: (root: string) => ({ paths: [join(root, 'dir')], recursive: true }),
-      refused: /Delete cancelled: confirmation was (declined|dismissed) by the user/,
+      refused: /Delete cancelled: approval for .*dir.* was (declined|dismissed) by the user/,
       applied: async (root: string) =>
         access(join(root, 'dir')).then(
           () => false,
@@ -476,6 +590,7 @@ describe('Pending confirmation outcomes', () => {
               assert.ok(!(await tool.applied(root)), 'skipped change must not apply');
             } else {
               assert.match(text, tool.refused);
+              assert.notStrictEqual(result.isError, true, text);
               assert.ok(!(await tool.applied(root)), 'refused change must not apply');
             }
           } finally {

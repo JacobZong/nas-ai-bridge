@@ -140,6 +140,10 @@ async with Client(transport) as client: ...
 - The server is stateless per request, with no session ID. One server can
   serve many clients at once, and they share its allowed folders, including
   folders granted by any one of them.
+- Clients also share one undo journal. `undo` therefore needs the undo `id`
+  from the tool result; `steps` and a bare `undo` are refused with
+  `INVALID_INPUT`. `undo` with `dryRun: true` lists every client's ids, and
+  any client can revert another client's change.
 - Prefer absolute paths. A relative path resolves against the root unless the
   server was started inside one, which a remote client cannot know.
 - 2025-era clients get no confirmations and no change notifications over HTTP;
@@ -273,12 +277,13 @@ found by `resources/read`.
 | `replace_text` | yes           | yes      | a folder and a glob             |       | `_meta`             |
 | `move`         | yes           |          | `moves` (100)                   |       | `_meta`             |
 | `delete`       | yes           |          | `paths` (1000)                  |       | `_meta`             |
+| `undo`         | yes           | yes      |                                 |       | `_meta`             |
 
 - Decide what to gate from the annotations, not from tool names: every tool
   that changes files has `destructiveHint: true` and `readOnlyHint: false`; the
   others have `readOnlyHint: true`. All have `openWorldHint: false`. A tool
   that takes a preview has a `dryRun` property in its `inputSchema`.
-- `--read-only` removes the six tools that change files from `tools/list`.
+- `--read-only` removes the seven tools that change files from `tools/list`.
   Calling one anyway throws `Tool create not found`. Check the list rather
   than assuming.
 - Input schemas are JSON Schema draft 2020-12 with no top-level `oneOf`,
@@ -299,10 +304,17 @@ the same data is available as JSON, in one of two places:
 
 - Tools that write their own text keep their data in `_meta`: `list`,
   `find_files`, `search_text`, `read`, `diff`, `edit`, `patch`,
-  `replace_text`, `move`, `delete`. They have no `structuredContent`, because
+  `replace_text`, `move`, `delete`, `undo`. They have no `structuredContent`, because
   some clients show `structuredContent` to the model instead of the text.
 - Tools without their own text (`list_roots`, `stat`, `create`) put the data
   in `structuredContent`, and the text block is the same JSON.
+- Every call that changes files carries `undo` (the undo id) or
+  `undoUnavailable` (the reason) in its `_meta`, or in `structuredContent` for
+  `create`. A call can carry both: the id restores the paths it could save, and
+  `undoUnavailable` reads `<path>: <reason>` for each path it could not, with the
+  paths joined by `; `, up to 20 of them. `<path>` is the file name, or the full
+  path when another path in the call has the same name. A move names its
+  destination. A copy names its destination too, and can carry an id.
 
 So read `result.structuredContent ?? result._meta` (Python:
 `result.structured_content or result.meta`). On 2026-07-28 connections
@@ -314,13 +326,14 @@ What is where:
 | Tool                             | Data                                                                                                                                                                                                    |
 | :------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `list`                           | `path`, `entries[]` (`name`, `relativePath`, `type`, `size` with `includeSizes`/`sortBy: 'size'`), `totalEntries`, `totalFiles`, `totalDirectories`, `totalBytes` (with the same options), `nextCursor` |
-| `find_files`                     | `root`, `results[]` (`path`, relative to `root`), `totalMatches`, `filesScanned`, `nextCursor`                                                                                                          |
+| `find_files`                     | `root`, `results[]` (`path`, relative to `root`; a directory ends in `/`), `totalMatches`, `filesScanned`, `nextCursor`                                                                                 |
 | `search_text`                    | `root`, `matches[]` (`file`, relative to `root`, `line`, `column`, `content`, `before`, `after`), `totalMatches`, `nextCursor`                                                                          |
 | `stat`, `read`, `edit`, `delete` | `results[]`, each `{ path, value }` or `{ path, error }`, and `summary` (`total`, `succeeded`, `failed`)                                                                                                |
 | `replace_text`                   | `root`, `results[]` (`path` relative to `root`), `summary`, `totalMatches`, `filesScanned`, and `diff` with `returnDiff: true`                                                                          |
 | `create`                         | `files[]` (`path`, `size`, `lineCount`, `mimeType`, `resourceUri`, ...), `directories[]`, and `failures[]`                                                                                              |
 | `move`                           | `moves[]` (`from`, `to`) and `failures[]`                                                                                                                                                               |
 | `diff`, `patch`                  | `a`/`b` or `path`, `linesAdded`, `linesRemoved`; a `patch` dry run also has `diff`                                                                                                                      |
+| `undo`                           | `steps[]` (`id`, `tool`, `results[]` each `{ path, value }` or `{ path, error }`); a step listing fewer paths than it ran has `truncated` and `totalResults`                                            |
 
 Notes on individual tools:
 
@@ -330,11 +343,15 @@ Notes on individual tools:
   text block is the file; with `paths` the files are joined under
   `// <path>` headers. For a file's exact text in code, read one `path` per
   call, or call `resources/read` on its `resourceUri`.
-- A partial read ends with a `// truncated: ...` line, and its
+- A partial read ends with a `// more lines ...` line, or `// truncated: ...` when the size limit cut it short, and its
   `_meta.results[].value.continuation` holds the arguments for the next
-  chunk. `includeHash: true` adds `contentHash` (SHA-256). Images and audio
+  chunk. `includeHash: true` adds `contentHash`: SHA-256 of the file text read,
+  without `lineNumbers` prefixes or `//` trailer lines, or of the raw bytes for
+  an image, audio or `binary: true` read. For head, tail or a line range it
+  covers that slice, and the trailer says `// sha256 (slice):`. `lineNumbers: true`
+  prefixes each line with its number and a tab. Images and audio
   come back as `image` and `audio` content blocks; other binary files fail
-  with `Binary file detected.` unless the call passes `binary: true`. Then a
+  with `BINARY_FILE` (`Binary file detected.`) unless the call passes `binary: true`. Then a
   full read returns the file as a `resource` block (`resource.blob` is base64,
   `resource.mimeType` the type), and `_meta.results[].value` holds `size` and
   `kind`. Line ranges are refused for binary files.
@@ -343,9 +360,9 @@ Notes on individual tools:
 - `stat` on a folder has no `size`; its `entryCount` is the number of entries
   directly inside it, hidden ones included and secret files left out. `0` means
   the folder is empty.
-- A dry run of `edit` or `replace_text` returns a unified diff as its text.
-  A dry run of `patch` returns the patched file as its text; the diff it
-  applied is in `_meta.diff`.
+- A dry run of `edit`, `patch` or `replace_text` returns a unified diff as its
+  text. A `patch` dry run's text starts with a `[dry run]` summary line, and
+  `_meta.diff` holds the same diff.
 
 ## Errors
 
@@ -353,9 +370,14 @@ There are three kinds of failure:
 
 1. **A tool failure** is a normal result with `isError: true`. The text says
    what went wrong; in a batch, each failed item also has a
-   `{ code, message, path, suggestion }` error. Input that does not match the
-   schema comes back this way too (`Input validation error: ...`), so a model
-   can correct itself.
+   `{ code, message, path, suggestion }` error. A call that fails as a whole,
+   before any per-path result (a patch that does not apply, a refused
+   pre-check), also carries that shape as `_meta.error`. A per-path failure,
+   even for a single `path`, sits in that tool's own collection in the
+   payload (`result.structuredContent ?? result._meta`): `results[].error`
+   or `failures`, as item 2 lists. Input that does not match the schema
+   comes back as text only (`Input validation error: ...`), so a model can
+   correct itself.
 2. **A partial failure** is not `isError`. A call with several paths sets
    `isError` only when every item failed. Check `summary.failed` (`stat`,
    `read`, `edit`, `delete`, `replace_text`) or `failures` (`create`, `move`).
@@ -366,8 +388,10 @@ There are three kinds of failure:
 
 Error codes in tool results: `ACCESS_DENIED`, `NOT_FOUND`, `NOT_FILE`,
 `NOT_DIRECTORY`, `TOO_LARGE`, `TIMEOUT`, `CANCELLED`, `INVALID_PATTERN`,
-`INVALID_INPUT`, `PERMISSION_DENIED`, `SYMLINK_NOT_ALLOWED`, `IO_ERROR`,
-`UNKNOWN`. A declined confirmation is `CANCELLED`. The `suggestion` field and
+`INVALID_INPUT`, `BINARY_FILE`, `PERMISSION_DENIED`, `SYMLINK_NOT_ALLOWED`, `IO_ERROR`,
+`UNKNOWN`. A declined confirmation is `CANCELLED`. `BINARY_FILE` is a text
+tool (`read`, `edit`, `patch`, `diff`, or `search_text` or `replace_text` on a
+file you name) refusing a binary file; `read` accepts it with `binary: true`. The `suggestion` field and
 the server's guide (below) say how to recover from each.
 
 ## Pagination and cached results
@@ -380,8 +404,8 @@ the server's guide (below) say how to recover from each.
 - Repeat the call with the same arguments plus `cursor`. Every page is cut
   from one snapshot taken by the first call, so the pages are consistent with
   each other.
-- The snapshot expires after about 60 seconds. If a cursor is rejected, start
-  again without one.
+- The snapshot expires about 5 minutes after its last page is read. If a
+  cursor is rejected, start again without one.
 
 The first page of a split result also carries `_meta.resourceUri` and a
 `resource_link` to `filesystem-mcp://result/<id>`: the whole result as JSON,
@@ -389,10 +413,16 @@ readable with `resources/read` for about 60 seconds. These cached results
 appear in `resources/list`, and each one added or expired sends
 `notifications/resources/list_changed`.
 
-A `find_files` or `search_text` scan that hit a limit ends with
-`// scan stopped early: ...` and sets `_meta.stoppedReason` (`maxResults` or
-`timeout`). The totals are then a floor, not a count. Narrow the path or the
-pattern. The [limits table](configuration.md#limits) has the numbers.
+A `find_files`, `search_text`, `list` or `replace_text` scan that hit a limit
+ends with `// scan stopped early: ...` and sets `_meta.stoppedReason`
+(`maxResults`, `maxMatches`, `maxFiles` or `timeout`; `maxMatches` and
+`maxFiles` are replace_text's caps). The totals are then a floor, not a count.
+Narrow the path or the pattern, or for `replace_text` raise `maxMatches` or
+`maxFiles`. The [limits table](configuration.md#limits) has the numbers. A scan
+does not follow a symlinked file. `_meta.skippedInaccessible` counts the entries
+and directories it could not read, and `_meta.skippedBinary` and
+`_meta.skippedTooLarge` count the files it would not read as text. A file you
+name yourself is refused instead of skipped.
 
 ## Progress, cancellation, and timeouts
 
@@ -404,16 +434,23 @@ pattern. The [limits table](configuration.md#limits) has the numbers.
   progress. The SDK's default request timeout is 60 seconds.
 - Abort the call's `AbortSignal` to cancel it. The SDK sends
   `notifications/cancelled` and rejects with an `AbortError`.
-- `list`, `stat` and `read` stop themselves after 5 seconds by default (the
+- `stat`, `read` and `edit` stop themselves after 5 seconds by default (the
   server's `--tool-timeout` or `FS_TOOL_TIMEOUT_MS` changes this) with a
-  `TIMEOUT` error. `find_files` and `search_text` stop at the same
+  `TIMEOUT` error. `find_files`, `search_text` and `list` stop at the same
   deadline but return what they found so far, with
   `_meta.stoppedReason: 'timeout'` (see
   [Pagination](#pagination-and-cached-results)). `replace_text` stops at
   the same deadline too: in a live run the files it already rewrote stay
   rewritten, and the text names them. Run a wide replacement with
-  `dryRun: true` first. `maxResults` does not shorten a scan; a narrower
-  `path`, `pattern`, or `maxDepth` does.
+  `dryRun: true` first. For `edit`, an item past the deadline fails with
+  `TIMEOUT` and leaves its file unchanged, while files already written in a
+  batch stay written and are named. `maxMatches` is a strict bound: `replace_text`
+  replaces at most that many matches, in walk order, and stops mid-file if
+  it must. The result says so with `stoppedReason: 'maxMatches'`. A `path`
+  that names one file honors an explicit `maxMatches` too. Without one, a
+  directory run stops between files at the default cap, and a named file has
+  no cap and every match is replaced. A narrower `path`,
+  `pattern`, or `maxDepth` also shortens the scan.
 
 ## Confirmations
 
@@ -433,8 +470,10 @@ The server asks the user before:
 Every form is an `elicitation/create` request in form mode, with a `message`
 and a `requestedSchema` that has exactly one property. Answer with
 `{ action: 'accept', content: { <property>: <value> } }`, or with
-`{ action: 'decline' }`. Declining fails that item with `CANCELLED`; for a
-grant, the path then fails with `ACCESS_DENIED`. Accepting with `skip` is not
+`{ action: 'decline' }`. Declining fails that item with `CANCELLED` in
+`create` and `delete`; in `move` it cancels the whole call, and nothing is
+moved; for a grant, the path then fails with `ACCESS_DENIED`. Accepting with
+`skip` is not
 a failure, and nothing changes. `create` and `move` list the path under
 `skipped` instead of `files` or `moves`, and `delete` reports
 `deleted: false` with the text `SKIPPED`. A client that announces success
@@ -455,8 +494,8 @@ client.setRequestHandler('elicitation/create', async ({ params }) => {
 
 The client must declare `capabilities: { elicitation: { form: {} } }`. Without
 it the server cannot ask, and the call fails with a message that names the
-alternative (`overwrite: true`, deleting files one by one, a path inside the
-roots).
+alternative (`overwrite: true`, a path inside the roots). A recursive delete
+of a non-empty directory has none, and the message says so.
 
 **Two ways to answer on 2026-07-28.** By default the SDK fulfils the server's
 `input_required` result through the same `elicitation/create` handler and
@@ -480,7 +519,7 @@ while (result.resultType === 'input_required') {
   for (const [key, request] of Object.entries<any>(result.inputRequests)) {
     inputResponses[key] = await askUserLater(request.params); // { action, content }
   }
-  // The retry fields are not in callTool()'s parameter type (SDK 2.3.1), hence the cast.
+  // The retry fields are not in callTool()'s parameter type (SDK 2.4.0), hence the cast.
   const retry = { ...params, inputResponses, requestState: result.requestState };
   result = await client.callTool(retry as CallToolRequest['params'], { allowInputRequired: true });
 }
@@ -537,7 +576,9 @@ if (client.getProtocolEra() === 'modern') {
   contents.
 - The file must exist when you subscribe. One that is deleted later stays
   watched, and a new file at the same path is reported.
-- A folder URI watches the whole tree below it, and the notification still
+- On macOS and Windows, a folder URI watches the whole tree below it; on
+  Linux, it watches the folder's direct children only (avoiding inotify
+  exhaustion and event loop blocks on large trees). The notification still
   names the folder, not the file that changed. Diff a `find_files` and `stat`
   snapshot to find out what changed, as the
   [hooks](../examples/clients/hooks/) example does.

@@ -5,6 +5,885 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.23.0] - 2026-11-17
+
+Lossy-text reads, path completion for `file://` resource URIs, and
+confirmation, watcher and transport fixes. Before upgrading, read Security if
+your HTTP server serves several users through one OAuth client, or your
+client revokes roots while it holds a `subscriptions/listen` stream. Read
+Changed if you pass `--api-key` or `--http-host` without `--port`, or if you
+treat `isError` as "the call failed" after a refused confirmation on `create`,
+`delete` or `move`, or after an `undo` that only skipped stale paths. Read
+Fixed if you match the error a declined access grant returned.
+
+### Security
+
+- **Confirmations**: a sealed confirmation round binds to the token's user
+  subject (`authInfo.extra.sub`) when the verifier provides one, else the
+  OAuth client id. Before, two users behind one client could answer each
+  other's confirmations.
+- **Resources**: root revocation stops updates on every subscription path,
+  including `subscriptions/listen`. Before, only a 2025-style
+  `resources/subscribe` was checked, so a listen kept notifying for files
+  under a revoked root.
+- **Resources**: the revocation check also tests a watched file's resolved
+  path, so a link inside a live root that points into a revoked root stops
+  notifying.
+
+### Added
+
+- `file://` resource URIs complete their `path`, like `filesystem-mcp://file`
+  URIs. UNC paths are left out, since the `file://` alias cannot address them.
+
+### Changed
+
+- A refused confirmation on `create`, `delete` or `move` (declined, dismissed,
+  or a race guard after approval) is no longer `isError`. The result still
+  carries the `CANCELLED` detail in its text and `_meta.error`.
+- An `undo` whose every path was skipped as stale is no longer `isError`.
+- A confirmation round stays valid for an hour, up from the SDK's ten
+  minutes, so a long batch of prompts no longer expires into a raw `-32602`.
+- A dismissed prompt says the person may be asked again.
+- The `filesystem-mcp://file` template states that a directory URI can be
+  subscribed (direct children only on Linux) but not read.
+- `stat` reports `lineCount` for UTF-16 text and for text that is not valid
+  UTF-8, counted as `read` shows them.
+- `read` adds `lossy: true` when it returns text that is not valid UTF-8 (shown
+  with U+FFFD), judged on the lines it returned. `edit`, `patch`,
+  `replace_text` and `diff` still refuse such files.
+- A UTF-16 file's size limit is judged on its bytes on disk, not on the
+  decoded text.
+- `--api-key` or `--http-host` without `--port` now exits 1. Before, the
+  server started on stdio and ignored both flags. Add `--port`, or drop the
+  flags for stdio. `--print-config` refuses the same command. `FS_API_KEY` and
+  `FS_HTTP_HOST` in the environment still start stdio.
+- The HTTP server allows 300 s, up from 60 s, to receive a whole request, so
+  a write near the size limit fits on a slow link.
+
+### Fixed
+
+- A declined or dismissed access grant ends the call as `CANCELLED`, not an
+  error, when no path in it can run. A path under a folder the person
+  declined or left unticked is denied with their answer instead of advice to
+  get a grant, so the model no longer retries into the same prompt.
+- An IPv6 HTTP bind prints its URL with brackets (`http://[::1]:3000`) in the
+  startup log and `--print-config`.
+- On stdio, a request that reuses the ID of an open `subscriptions/listen` is
+  refused with `-32600`. Before, its reply silently stopped the listen's
+  resource updates.
+- HTTP shutdown stops in-flight requests before it clears server state, and
+  still closes if clearing that state fails.
+- A watcher that errors notifies its subscribers, so they re-read the file;
+  a later subscribe starts a new watcher.
+- Resource updates resume when a revoked root is granted again. Before, a
+  `subscriptions/listen` stream stayed silent after a revoke and re-grant.
+- Bursts of `notifications/resources/list_changed` from stored tool results
+  are merged into one within 100 ms, on every transport.
+
+## [2.22.0] - 2026-11-16
+
+Exclude globs, directory search, UTF-16 reads, a truncated head for
+oversized reads, and writes, moves and deletes anchored to the folder they
+validated. Before upgrading, read Security if your client withdraws roots
+during a session, reads Terraform, browser or cloud-CLI credential files, or
+uses Windows paths that end in a dot or space; read Changed if you match
+`TOO_LARGE` or `BINARY_FILE` from `read`, write over directories or FIFOs,
+pass `~\` paths on Linux or macOS, rely on `edit` reporting NO MATCH for
+whitespace-only differences, or hold page cursors.
+
+### Security
+
+- **Roots**: each `roots/list` answer now replaces the roots the client declared instead of adding to them, so a root the client withdraws is revoked. Startup roots and user-approved access grants are never revoked. A failed or superseded `roots/list` changes nothing.
+- **Resources**: a subscription stops sending `resources/updated` for files under a root that was revoked; before, the root was checked only when the subscription started.
+- **Sensitive files**: Terraform variable files (`*.tfvars`, `*.tfvars.json`), `.dev.vars`, `.my.cnf`, the gcloud, GitHub CLI and Terraform credential folders under `AppData/Roaming`, macOS keychains, Chrome and Edge browser profiles, and the container secret mounts `/run/secrets` and `/var/run/secrets` are now refused; before, they could be read or granted.
+- **Paths**: on Windows, a path component that ends in a dot or space is refused below a root, since Windows would open a different name. Superscript device names such as `COM¹` are recognised as devices.
+- **Writes**: on POSIX, a whole-file write, a recursive mkdir and a single-entry delete run anchored to their validated folder; a parent swapped for a link after validation fails with `ACCESS_DENIED` and nothing lands outside the roots.
+- **move**: a move stages the entry in its validated source folder, crosses to the validated destination folder and checks the entry's identity there. A failed move sends the entry back anchored at the source folder, so a swapped source folder cannot receive it.
+- **Reads**: off Linux, the check that an opened file is still the validated one runs inside the validated folder, so an ancestor swapped to a link and back between checks is caught.
+
+### Added
+
+- **Roots**: `--confine-roots` (`FS_CONFINE_ROOTS`) keeps client-declared roots and approved access grants inside the startup roots.
+- **Resources**: workspace files can be read by `file://` URL through a read-only alias template; hosts other than `localhost` and undecodable URLs fail with `InvalidParams`. Subscriptions stay on `filesystem-mcp://file/`.
+- **list, find_files, search_text, replace_text**: `exclude` globs leave out entries and everything under a matching folder before the walk reads them. A pattern without `/` matches a name at any depth; with `/` it matches the path relative to `path`. Matching folds case and ignores a leading `./` and a trailing `/`.
+- **find_files**: `type: "directory"` or `"any"` also matches directories; directory results end in `/`. A bare word that matches nothing gets a hint to add wildcards.
+- **edit**: `returnDiff` includes the unified diff in a live run, cut at 20 KB per file.
+- **edit**: an unmatched `oldText` quotes the closest lines of the file, and notes when the whitespace-tolerant retry matched more than once.
+- **read**: UTF-16 text with a byte-order mark is returned decoded, with `encoding` set. The write tools still refuse it.
+- **search_text**: UTF-16 files with a byte-order mark are searched.
+- **stat**: `lineCount` for text files up to 256 KiB, in calls of up to 20 paths, and `hardLinks` for a file with other names.
+- **Tools**: read-only tools publish `idempotentHint: true` and `destructiveHint: false`; mutating tools publish `idempotentHint: false`.
+- **Scans**: a walk says which hidden entries it skipped.
+
+### Changed
+
+- **read**: a single-path whole read past the size limit now returns its first 2000 lines (up to 256 KiB) with continuation args; before, it failed with `TOO_LARGE`. A batch file still fails `TOO_LARGE`, and so does a UTF-16 file past the limit in every mode. A line too long for a partial read ends it, keeping the lines above.
+- **read**: a UTF-16 file with a byte-order mark is now decoded as text; before, it was treated as binary.
+- **edit**: an `oldText` with no exact match is retried ignoring indentation and spacing, and applied when that matches once; the summary says so. Before, it reported NO MATCH.
+- **Writes**: a whole-file write over a directory, FIFO or other non-regular file now fails with `NOT_FILE` before any temporary file is created; before, a directory gave a raw `EPERM` and a FIFO was replaced.
+- **Paths**: a `~\` prefix expands to the home folder only on Windows; on Linux and macOS it is now a literal name.
+- **Paging**: cursors from `list`, `find_files` and `search_text` last 5 minutes after their last page; before, they expired about 60 seconds after the first call. Snapshots are capped by item count.
+- **Paths**: path arguments may be relative to a root; the tool descriptions now say so.
+- **Paths**: a broken symbolic link reports `NOT_FOUND` with `Broken symbolic link: its target does not exist` instead of `Path not found`.
+
+### Fixed
+
+- **search_text**: a snapshot heavier than the cache cap, such as 10,000 matches at context 10, is kept; before, it was dropped and page 2 failed with `Invalid cursor`.
+- **stdio**: tool calls from clients that send `roots/list` wait until the client's roots are seeded; before, an early call could be refused.
+- **Writes**: a large write or a hung mount no longer stalls other requests; the write, fsync, owner and mode run asynchronously, so the tool timeout can still fire. Write and delete validation is also bounded by the tool timeout.
+- **Writes**: on Windows, a rename blocked by another process is retried, then the file is written in place.
+- **Writes**: a write over a FIFO is refused before the undo capture opens it, so it can no longer block.
+- **move**: on a case-folding filesystem, a respelled name that resolves to the source's own inode is now moved; before, the move was skipped and reported success. A rename onto a hard link of the same inode does nothing, as POSIX `rename` does.
+- **mkdir**: a macOS working directory with the `/System/Volumes/Data` prefix no longer refuses the first new folder.
+- **Reads**: verified reads off Linux keep working when the server's working directory was deleted.
+- **Paths**: a Windows root folder whose own name ends in a dot is usable; only components below the root are checked.
+- **Scans**: the hidden-entry note no longer counts default-excluded names such as `.git` unless `includeIgnored` is set, since `includeHidden` does not bring them back. A scan cut short by its deadline skips the hidden-entry count.
+- **Scans**: large Windows searches no longer repeat link and sensitive-file checks for every file.
+- **find_files**: directory searches filter before scanning.
+- **stat**: line counting is bounded by time, and the oversized read head by bytes.
+
+## [2.21.0] - 2026-11-14
+
+Eight path, swap and logging fixes, a bound on HTTP request bytes, and
+appends that start on a new line. Before upgrading, read Changed if you
+append to files with `create`, match error codes from `read`, `stat` or
+`list`, apply diffs to files that start with a byte-order mark, or read
+UTF-16 files as resources; read Security if you send many large HTTP
+requests at once (`503`) or write to paths another process may swap.
+
+### Security
+
+- **Writes**: when saving a file's old bytes for undo finds that a parent folder was swapped for a link out of the allowed roots, the write now fails with `ACCESS_DENIED`; before, the refusal was logged and the write went ahead. A target swapped for a symbolic link now fails with `SYMLINK_NOT_ALLOWED` the same way.
+- **Writes**: a write re-checks its folder just before creating the temporary file, and refuses with `ACCESS_DENIED` when the folder now resolves outside the allowed roots or into a read-only root.
+- **Reads**: the check that an opened file is still the validated one compares exact 64-bit file ids; before, two NTFS files with nearby ids could be taken for one.
+- **HTTP**: the request bytes being received at once are bounded; further requests get `503` until one finishes. Bodies under 1 MiB draw on a separate 32 MiB pool, and a compressed body counts at its largest decompressed size. Before, a few parallel maximum-size bodies could exhaust the server's memory.
+- **Logging**: a failure to create a resource watcher logs its error text with control characters flattened, so a file name cannot forge extra log lines.
+- **Logging**: a resource URI sent by a client is cleaned of control characters and cut to 256 characters before it is logged, so a client cannot forge extra log lines through a subscribe.
+- **Paths**: inside a case-sensitive folder on Windows or macOS, a path whose name differs from an allowed root's only in ASCII case is now refused; before, it could reach a sibling folder outside the root. Root containment now checks the entry on disk.
+- **Reads**: on Windows and macOS, where the open cannot refuse a link, a read now checks that the opened file is still the validated one and still inside the allowed roots, and refuses with `ACCESS_DENIED` if the path was swapped for a link after validation.
+
+### Added
+
+- **HTTP**: the server logs a warning when it listens beyond loopback with no root boundary, since a client holding the API key can then approve its own access grants.
+
+### Changed
+
+- **Errors**: an operating-system failure such as a busy file (`EBUSY`), a handle limit or a disk error now reports `IO_ERROR` in every tool; before, `read` reported it as `NOT_FILE`, `stat` as `NOT_FOUND` and `list` as `NOT_DIRECTORY`, with a hint for the wrong problem.
+- **create**: `append: true` now starts the content on a new line when the existing file does not end with one; before, the text was joined to the last line. The newline is CRLF when the content uses CRLF. Nothing is added to an empty or new file, or when the content already starts with a newline (#153).
+- **patch**: in a file that starts with a byte-order mark, line 1 of a diff is now matched as typed first and only then with its leading U+FEFF removed, as `edit` does; a diff that types a U+FEFF after the mark as text now applies, and a mismatch reports the line as typed. A line 1 that matches only once its U+FEFF is removed must also match at line 1: one that would apply further down is now refused, and a typed U+FEFF on a line hunk 1 lands on below line 1 is kept.
+- **Resources**: reading a UTF-16 file as a resource now returns it as a base64 blob; before, it was decoded as text.
+
+### Fixed
+
+- **read**: a binary read of a file that grows while it is being read is refused with `TOO_LARGE` once it passes the size limit; before, the whole file was returned. The read buffer starts at the file's size and grows only if the file does, so a small read no longer holds a buffer of the full size limit.
+- **list**: a tree of more than 20,000 entries now says `kept the first 20000 of N entries; the totals are exact`; before, the text named a 10,000-result cap and a `maxResults` argument `list` does not have, and called the exact total a lower bound.
+- **replace_text**: two different hard-linked files are no longer taken for one file on NTFS, where file ids exceed what a number holds; before, the second file could be skipped without being counted.
+- **Paths**: a root of `/` on Linux or macOS now admits the paths under it; before, every one was refused. A Windows drive root such as `C:\` no longer costs two extra file checks per path.
+- **read**: `binary: true` now returns a UTF-16 svg as an image, as the default read does; before, it was refused.
+- **Writes**: writes, rewrites, appends and undo captures to two hard links of one file now run one at a time; before, they could interleave.
+- **create**: two entries in one batch that name the same path and wait for approval no longer race each other's writes.
+- **Resources**: a subscribe cancelled while its watcher is starting no longer leaves later subscribes to that URI marked as cancelled.
+- **Memory**: page snapshots and cached results expire after 60 seconds on an idle server; before, they stayed until the next request.
+
+## [2.20.0] - 2026-11-11
+
+One Text view and one matching engine for `search_text`, `replace_text`,
+`edit` and `patch`, one confirmation path for `create`, `delete` and `move`,
+four path-guard and confirmation fixes, and tool descriptions rewritten in
+plain words. Before upgrading, read Changed if you use regexes in
+`search_text` or `replace_text` (anchors, `\r`, cross-line matches), match the
+text of a declined confirmation, or subscribe to a directory on Linux.
+
+### Security
+
+- **Confirmation**: when one file is named in two spellings in a batch and is replaced between the two checks, the server now asks again; before, the approval given for one spelling could let the other write or delete an entry the user never saw.
+- **Path guard**: a delete, move or copy source that exists but cannot be resolved is now refused with "Cannot access path" instead of skipping the root, denylist and read-only checks.
+- **Path guard**: Windows system folders are found from environment variables on any drive; before, the guard assumed drive `C:`.
+- **delete**: a recursive delete asks once more, with the protected-files warning, when such a file appears in the folder while the first prompt is open.
+
+### Added
+
+- **HTTP**: the server logs a warning when it starts without an API key, since any local user or process can then call it and approve its own access grants.
+- **read**: a line range that starts past the end of the file now says `// no lines at or after line N` instead of returning nothing.
+
+### Changed
+
+- **Tool descriptions**: every tool description and parameter description is rewritten in plain words and says when to pick the tool and what it returns. No tool, input field or schema changed.
+- **edit**, **patch**, **replace_text**: a change that would grow a file past the file-size limit (`FS_MAX_FILE_SIZE`) is refused with `TOO_LARGE` and nothing is written; before, the file was written and the read tools then refused it.
+- **create**: a directory entry nested under a file entry in the same call is refused before anything is written.
+
+- **create**, **delete**, **move**: a refused or dismissed confirmation now reports `<Tool> cancelled: approval for "<path>" was declined by the user` in every tool; before, each tool worded it differently and `delete` did not name the path.
+- **Undo**: a copy whose files total more than eight times the undo budget (256 MiB by default) no longer gets an undo id; before, every copied byte was read a second time to hash it. The copy itself is unaffected.
+- **search_text**: a regex that can match a line break (such as `a\s+b`) now matches across lines, and the match is reported on the line where it starts.
+- **search_text**: a regex that can match across lines skips a walked file over 4 MiB (counted in `skippedTooLarge`) and refuses a named one. Patterns that stay on one line still search files of any size.
+- **search_text**: `\A` and `(?-m)^` now match only at the start of the file, not at the start of every line.
+- **replace_text**: a regex `\r` no longer matches in an all-CRLF file, which both tools now see with LF endings; write `\n` instead. The file keeps its CRLF endings on write. In a mixed-ending file, a regex sees each `\r\n` as `\n` too, so `$` matches before it; a lone `\r` stays visible.
+- **replace_text**: a regex replace of `\r\n` with `\n`, used to normalise line endings, now matches nothing; normalise endings by other means.
+- **edit** and **patch**: a leading UTF-8 byte-order mark is hidden from `oldText` and from diffs, and kept on write. An all-CRLF file is matched as LF, so `oldText` and hunks may use either ending.
+- **Resource subscriptions**: on Linux, a subscription to a directory now reports changes to its direct children only; before, it walked and watched the whole tree, which could block the server and use up the user's inotify watches on a large folder. macOS and Windows still report the whole tree.
+
+### Fixed
+
+- **search_text**: a UTF-8 byte-order mark no longer hides line 1 from `^` patterns or shifts its column numbers.
+- **replace_text**: a UTF-8 byte-order mark no longer hides line 1 from `^` patterns; the mark stays in the file, matching `search_text`.
+- **patch**: a patch that changes nothing no longer rewrites the file or records an undo entry.
+- **patch**: a diff saved with its own UTF-8 byte-order mark now applies; before, the mark was dropped only when the target file had one too.
+- **diff**: the "Diff not computed" error now says a retry can help, since a busy server produces it too.
+- **HTTP graceful shutdown**: close idle keep-alive connections immediately so server disposal finishes within the process shutdown budget.
+- **Windows device paths**: block CONIN$, CONOUT$, COM0, and LPT0 device names to prevent console input hangs.
+- **Create tool validation**: validate against duplicate directory paths and file/directory name collisions before executing batch creation.
+- **Concurrency lock queue**: isolate exclusive task callbacks from resolution payloads so callers receive zero arguments.
+- **replace_text**: `^` and `$` in a regex now match at every line, as `search_text` previews them; before, they matched only the start and end of the file. Use `\A` to anchor to the start of the file; `\z` anchors to its end only when the file has no final newline.
+- **search_text**: a literal typed with `\r\n` now matches an all-CRLF file, as it already did in `replace_text`.
+- **replace_text**: a regex that stays on one line now works on files over 4 MiB.
+- **replace_text**: `^` and `$` follow the lines `search_text` reports, so nothing is matched after the final newline or in an empty file.
+- **replace_text**: `\z` and `(?-m)$` no longer match after a file's final newline, since a final newline does not start a line. To append at the end of such a file, match `\n\z`.
+- **replace_text**: `$` now matches at every line end in a CRLF file.
+- **create**: two entries that reach one file through a linked folder no longer both report success while one content is lost; the first is written and the later entry fails with "another entry in this batch already writes".
+- **delete** and **move**: a recursive removal now retries an entry another process holds for a moment (an indexer or antivirus on Windows); before, it could stop part-way through the tree.
+- **replace_text**: `$<name>` for a named group that took no part in a match (the other side of an alternation) now expands to nothing, as `$1` does; before, the text `$<name>` was written into the file.
+- **replace_text**: in a file with mixed line endings, a replacement that reads a capture group holding a line break is now refused when that group's line ending cannot be told (the same text sits in the match with both endings); before, the first ending in the match was written.
+- **edit**: `newText` that begins with U+FEFF and replaces text at the very start of a file with a byte-order mark no longer leaves two marks in the file; `patch` already behaved this way.
+- **delete**: one symbolic link named twice in different letter case (on Windows and macOS) is now deleted once and reported once; before, the second name reported a not-found failure.
+- **Resource subscriptions**: an unsubscribe that arrives while its subscribe is still validating the path now takes effect; before, the subscription stayed live. A watcher that fails to start no longer ends another subscriber's lease.
+- **Resource subscriptions**: a cancelled subscription no longer leaves its notification callback active, and a change to a file named in a different letter case (on Windows and macOS) now notifies its subscribers.
+- **replace_text**: an escaped parenthesis or a parenthesis inside a character class no longer declares a capture name, and a mixed-ending match no longer refuses a replacement whose groups are unambiguous.
+- **create**: a `~` path is expanded before duplicates are checked, and two entries naming one file in different spellings ask one overwrite question.
+- **CLI**: an empty `FS_API_KEY` now counts as unset, as an empty `FS_PORT` already did; before, a loopback HTTP server refused to start with an insecure-key error.
+- **Access grants**: granting one directory twice keeps a single grant entry.
+- **find_files**: `sortBy: "name"` breaks ties between equal basenames by path, so the order is stable.
+- **--allow-cwd**: the project-root search ignores a boundary that does not enclose the working directory and stops at the home folder only when the working directory is inside it.
+- **No roots**: the error now points to `list_roots` instead of a tool that does not exist.
+
+## [2.19.3] - 2026-11-07
+
+Fixes to `read`, `delete`, `undo` and error reporting, lower memory and event-loop
+cost for large trees and diffs, and rewritten tool descriptions. Nothing needs
+adapting before upgrading.
+
+### Security
+
+- **The HTTP rate limiter bounds its per-IP table.** A flood of distinct addresses can no longer grow it without limit.
+
+### Changed
+
+- **Tool descriptions are rewritten.** All 14 tools now say when to use them, what they return, and which sibling tool fits. Inputs, results and behavior are unchanged.
+
+### Fixed
+
+- **`read` accepts a single-line tail at the exact budget.** A `tail` read of a file whose text fit the batch budget by one byte was rejected because the trailing newline was counted.
+- **`read` batches stay within memory and charge the budget in input order.** Over-budget slices are no longer held in memory.
+- **`delete` reports a missing path once.** With `ignoreIfNotExists`, paths that resolve to the same location are no longer listed twice.
+- **`undo` abandons an append capture when the file is created at the same time**, instead of recording a wrong restore point.
+- **A timeout is reported as a timeout.** `TimeoutError` now takes priority over an outer `AbortError`, and failed requests give a clearer message.
+
+### Performance
+
+- **`.gitignore` files load on demand** during a glob instead of in a walk of the whole tree, and ignore files are read asynchronously.
+- **`diff` reuses a warm worker thread**, and its queue holds 16 waiting diffs.
+- **`undo` tracks its journal size incrementally**, and `patch` and `replace_text` skip work they do not need.
+
+## [2.19.2] - 2026-11-07
+
+A description-only release: the `diff` tool now says when it gives up. Nothing
+changes for callers.
+
+### Documentation
+
+- **The `diff` description says when it gives up.** Files too different to diff in time return `TOO_LARGE`.
+
+## [2.19.1] - 2026-11-07
+
+Two security fixes: a rate-limit bypass over HTTP and a diff that stalled the
+server. Before upgrading, read Security if you set `FS_TRUST_PROXY`: a hop
+count such as `1` now stops the server from starting.
+
+### Security
+
+- **`FS_TRUST_PROXY` no longer accepts a hop count** ([GHSA-f423-gwmw-6wwh](https://github.com/j0hanz/filesystem-mcp/security/advisories/GHSA-f423-gwmw-6wwh)). A hop count let a client that reached the server directly forge `X-Forwarded-For` and skip the per-IP rate limit. Replace `FS_TRUST_PROXY=1` with your proxy's address, such as `loopback`. The server now refuses to start with a hop count or `true`/`false`.
+- **Big diffs no longer stall the server** ([GHSA-9p5w-jvxw-wrcg](https://github.com/j0hanz/filesystem-mcp/security/advisories/GHSA-9p5w-jvxw-wrcg)). A diff of two large, mostly different files held the event loop for up to 1 s, and a stream of them kept every other client waiting. Diffs over 1000 lines or 64 KiB now run in a worker thread, one at a time, and other requests are served meanwhile. When four big diffs are already waiting, a further one is skipped the way a diff past its deadline is: `diff` answers "too large", and `edit`, `patch` and `replace_text` leave out the preview.
+
+## [2.19.0] - 2026-11-06
+
+Copies that can be undone, a structured error on failed calls, and failure
+messages that say what went wrong. Before upgrading, read Changed if you call
+`undo` with `steps` after a copy, parse `read` hash lines, or match `undo` or
+`patch` error text.
+
+### Added
+
+- **`move` copies can be undone.** A copy now returns an undo id. `undo` removes what the copy created and restores what it replaced, with the saved file mode. A copy over a hard-linked file, a copied folder without owner write, or a copy too large for the undo budget still gives no undo.
+- **Failed calls carry `_meta.error`.** When a whole call fails, the result's `_meta.error` holds `{ code, message, path, suggestion }`, the same shape as per-path errors. The text is unchanged.
+
+### Changed
+
+- **`undo {steps: N}` counts copies.** A copy is now an undo step, so `steps: 1` right after a copy reverts that copy, not the call before it.
+- **`read` marks a slice hash.** With `head`, `tail` or a line range, the hash line reads `// sha256 (slice): …`, and the hash covers that slice only. A whole-file read keeps `// sha256: …`.
+- **`undo` says why each path was skipped.** The single `Not restored: it or its folder was modified since this undo step was recorded` is replaced by specific reasons, such as `Not restored: it was deleted since this undo step was recorded` or `Not restored: the folder is no longer empty`.
+
+### Fixed
+
+- **`patch` names the line that differs.** A failed hunk now ends in `at line 4: expected "d", found "Z"`, counting blank context lines. Long lines show where they differ, surrogate pairs stay whole, and a missing line reads `found end of file`. `(hunks must be in file order)` appears only when reordering would let the patch apply.
+- **No grant advice where no grant is offered.** An out-of-root error for a system folder, a drive root, or a path outside `FS_ROOT_BOUNDARY` now says only a startup root can admit it, instead of suggesting a grant.
+
+### Documentation
+
+- **The client guide says what a hash covers** and where per-path errors live.
+
+## [2.18.4] - 2026-11-06
+
+Tool descriptions that route `delete`, `list`, `move`, `read` and `stat` to the
+sibling tool that fits, and state two input rules. Inputs, results and behavior
+are unchanged, so nothing needs adapting before upgrading.
+
+### Documentation
+
+- **`delete`, `list`, `move`, `read` and `stat` name a sibling tool.** `delete` points to `move` to relocate a path. `list` points to `read` for contents. `move` points to `delete` to remove a path. `read` points to `search_text` to find text and `list` for directories. `stat` points to `list` for a directory.
+- **`move` scopes `overwrite` to copies.** It skips the prompt for copies only. A move onto a different existing file asks, and one onto a different non-empty directory is refused.
+- **`read` and `stat` state the `path`/`paths` rule.** Pass one or the other, not both. `read` also says `binary: true` returns the whole file with no slice.
+
+## [2.18.3] - 2026-11-06
+
+Tool descriptions that tell an agent how results page, how to preview or revert
+a write, and which sibling tool fits. Inputs, results and behavior are
+unchanged, so nothing needs adapting before upgrading.
+
+### Documentation
+
+- **`find_files` and `search_text` say how to page.** Both point at the trailer's cursor for the next page. `find_files` also says hidden and ignored files are skipped by default, and sends directory browsing to `list`.
+- **`edit`, `replace_text` and `patch` name their preview and revert paths.** Each mentions `dryRun`, and `edit` and `replace_text` mention `undo`. `edit` says batch files succeed or fail separately. `replace_text` says a directory run stops near 100 matches unless `maxMatches` sets a strict cap, and that it writes files one at a time.
+- **`create` says an overwrite needs approval.** Replacing an existing file takes `overwrite: true` or the user's confirmation.
+- **`undo` states its HTTP rule and its result.** Pass an undo id or `steps`, not both. Over HTTP a revert needs an id. A large undo cuts its file list short.
+- **`list_roots` says when to call it.** Call it first when you do not know where paths may point.
+- **`stat` shortens its Windows `created` note** and points to `read` for contents.
+- **New logo.** The README and social preview use the plugged-folder logo.
+
+## [2.18.2] - 2026-11-05
+
+Tool replies that name what failed and what changed, and schema docs that state
+the cases callers hit. Before upgrading, read Changed if you parse `search_text`
+or `replace_text` text, or match `patch` errors or `undo` reason lines.
+
+### Changed
+
+- **`search_text` prints the match count.** A page that holds every match now ends in a line like `// 3 matches · 2 files`, before any skip notice. Paged results keep the pager's total.
+- **`replace_text` names the changed files.** A write with `returnDiff` off, or with a returned diff cut short, now adds `// changed: a.txt, b.txt`. It lists up to five paths, then `and N more`. In this line and in the early-stop warning, a name with a comma, a double quote or a control character goes by its JSON spelling, so it cannot read as two paths.
+- **`undo` reason lines say `SKIPPED`.** A restore skipped because the file or its folder changed used to print `CANCELLED` in the reason line, while the step line said skipped. Other error codes stay as they were.
+
+### Fixed
+
+- **`patch` names the hunk that failed.** The error now reads `hunk 2 (starting at line 40) does not match file content`, using the start line from the submitted diff. A patch too large to diagnose within the apply budget keeps the old wording, `hunk context does not match file content`.
+
+### Documentation
+
+- **`create` and `delete` state the no-prompt outcome.** The schemas say a client that cannot show a prompt fails with `INVALID_INPUT`. A recursive `delete` of a non-empty folder then deletes nothing in the call.
+- **`search_text` and `replace_text` cross-reference their case defaults.** `search_text` ignores case by default and `replace_text` matches it, so a reported match can go unreplaced.
+- **`stat` explains `created` on Windows.** A rewrite swaps in a new file, so `created` becomes that write's time. A file shared through hard links is rewritten in place and keeps it.
+- **`undo` qualifies `dryRun`.** A preview of the whole history assumes each call is reverted after the newer ones, so a file changed since can still show as restored. Previewing one id shows that call alone.
+
+## [2.18.1] - 2026-11-05
+
+Clearer `delete` and `undo` errors, and diff headers that show file names as
+written. Before upgrading, read Changed if you parse `undo` text, and read Fixed
+if you match `delete` refusal text or escaped names in diff headers.
+
+### Changed
+
+- **`undo` lists one step per line.** A reply covering several calls used to join them on one line with `·`. Each step in a dry run now also ends in `[dry run]`.
+
+### Fixed
+
+- **`delete` errors no longer lead to a dead end.** On a client that cannot confirm, a non-empty folder's error no longer suggests `recursive: true`. Both refusals now say to ask the person to delete the folder, or to agree to emptying it first. A refused batch names the folders. Clients that can confirm see no change.
+- **An unknown `undo` id says how to find the ids.** The hint now says to run `undo` with `dryRun: true`. It used to say to verify a path.
+- **`replace_text` diff headers are plain on Windows.** A path shown in full, as with several roots, came out as `"c:\\app\\index.html"`. It now reads `c:/app/index.html`.
+- **Diff headers show non-ASCII file names as written.** `år.txt` came out as `"\303\245r.txt"` in `diff`, `edit`, `patch` and `replace_text`. A name with a double quote, a backslash, a control character or a bidirectional control stays quoted, and the `Index:` line now quotes it too, so a file name cannot forge a header line.
+
+## [2.18.0] - 2026-11-05
+
+Tool replies that say what happened, and refusals and docs that match what the
+server does. Before upgrading, read Changed if you parse `patch` dry-run or
+`undo` text: a `patch` dry run no longer returns the resulting file. Read Fixed
+if you send `move` batches: a chain with a full destination now moves nothing.
+
+### Changed
+
+- **A `patch` dry run returns a labelled diff.** It used to return the whole resulting file with no label. The text now starts `patch: name +1 -1 [dry run]`, followed by the diff of where the hunks landed. `diff` in the structured result holds that diff, not the one passed in.
+- **`undo` replies say what happened.** A real undo says `reverted`; a preview says `would revert` and ends in `[dry run]`. A skipped or failed path gets a line with its reason, up to 20 lines and then a count of the rest.
+- **`move` shows the change of folder.** When the base name stays the same, the reply reads `README.md → docs/README.md`. A rename in one folder is as short as before.
+- **A refused recursive delete says what it left alone.** On a client that cannot confirm, the refusal says no path in the call was deleted, and no longer suggests deleting the entries one by one.
+
+### Fixed
+
+- **The docs say what happens when a client cannot ask.** The "Allowed folders" setting and the README promised a prompt; a client that cannot show one gets a refusal. The README also says `overwrite: true` replaces a file without asking.
+- **The `find_files` and `search_text` descriptions mention absolute paths.** A path comes back absolute when a relative one would not read back, and either can be passed to `read`.
+- **A `move` chain batch gets the right refusal.** `[src→dst, dst→other]` with a full `dst` moved `dst` and then refused `src`, saying `dst` was non-empty. Both pairs are now refused with "Issue dependent moves one at a time", and nothing moves.
+- **Refusals name the Claude Desktop extension's settings.** The read-only refusals name "Read-only folders". The secret-file refusal says `--allow-sensitive` applies outside the extension, and that "Extra blocked files" stays blocked.
+- **`--read-only-roots` warns about a folder that does not exist.** The server still starts and protects that path, but a typo no longer goes unnoticed.
+- **The configuration guide and README describe the extension's settings.** They cover "Read-only folders", "Extra blocked files" and "Unblocked secret files".
+- **`patch` dry-run counts match the diff shown.** `linesAdded` and `linesRemoved` used to count lines a hunk re-added unchanged.
+- **A skipped `move` undo no longer blames only the old path.** The reason now says the moved entry, its old path or a folder either needs was modified.
+- **Listed `undo` results stay inside their 2 MiB budget.** Array brackets and separators were not counted.
+- **The docs no longer imply a copy can be undone.**
+- **`move` batches check directory merges in parallel.** Checking one pair at a time added each pair's latency on slow storage, and cancelling a batch did not stop the remaining checks.
+
+## [2.17.0] - 2026-11-05
+
+Easier settings for the Claude Desktop extension, with a folder picker for
+read-only folders, and clearer answers from `read`, `list` and `move`. Before
+upgrading, read Fixed: the registry's Docker entry no longer lists write tools,
+a directory move onto a non-empty directory answers `INVALID_INPUT` without a
+prompt, and `replace_text` with `includeHidden: true` can now change dotfiles
+under `**/name/**`. Read Changed: `search_text` rows from a single-file search no
+longer repeat the path.
+
+### Added
+
+- **`--read-only-roots` takes any number of read-only folders, one per argument.** Every argument after it is read-only, so it must come last. A folder that does not exist yet is accepted and protected once it appears.
+- **The Claude Desktop extension can unblock a secret file.** Its new "Unblocked secret files" setting passes `FS_ALLOWLIST`, the fix the `ACCESS_DENIED` message names.
+- **`read` can number its lines.** `lineNumbers: true` works on whole files, `head` and ranges. A numbered read that would pass the size limit is refused, with advice to read a slice.
+
+### Changed
+
+- **The Claude Desktop extension's settings explain themselves.** They name what is blocked by default, link the full list, and show examples with several items. Saved settings carry over.
+- **The Claude Desktop extension picks read-only folders with a folder picker.** There are no paths or separators to type. Folders saved in the typed field keep working, and both settings apply.
+- **Refusing a secret file names the extension setting.** The message offered only a restart with a flag, which a Claude Desktop user cannot do.
+- **`create` says that `append` adds no newline.** The text is written verbatim, so send the newline as part of the content.
+- **A refused cursor says why it may have gone stale.**
+- **`search_text` prints a named file's path once.** Rows from a single-file search no longer repeat it. Directory searches and `_meta` are unchanged.
+- **`list` says what it left out.** A raised `maxDepth` reports how many directories it did not expand, and a walk that skips ignored folders names them.
+- **`read` errors carry their code and next step.** They now match what `stat` and `create` report. `ACCESS_DENIED` says what to do when the path must stay outside the roots.
+- **`read` tells the client how large its results can be.** Claude Code keeps results up to 200,000 characters inline instead of saving them to a file outside the roots.
+
+### Fixed
+
+- **The registry's Docker entry no longer advertises tools that cannot work.** It mounted the folder read-only but kept every write tool, so each write failed with `EROFS`. It now passes `--read-only`.
+- **A directory move onto a non-empty directory is refused up front.** It asked to overwrite, then failed with a raw `EPERM` or `ENOTEMPTY`, and a cross-device move first copied the whole tree. It now answers `INVALID_INPUT` before any prompt or copy. `copy: true` still merges.
+- **`read` no longer calls a complete slice truncated.** `// truncated:` now means the size limit cut the read short.
+- **`includeHidden` reaches dotfiles under `**/name/**`.** `find_files`, `search_text` and `replace_text` skipped them silently when a wildcard came before a trailing globstar. `replace_text` with such a pattern and `includeHidden: true` now also changes those files.
+
+## [2.16.0] - 2026-11-04
+
+A hardening release. Network paths and more credential files are refused, one
+path that can't be undone no longer costs the rest of its call, and a failed
+`copy` keeps the file it would have replaced. Before upgrading, read Security:
+more files and folders now answer `ACCESS_DENIED`, a recursive delete of a git
+repo warns and can't be undone, and more folders can't be granted. Read Changed:
+`replace_text` matches case by default, text tools answer `BINARY_FILE`, a named
+file that can't be scanned fails the call, and `edit` and `patch` have new
+limits. Read Removed: `replace_text` no longer accepts `maxResults`. Read Fixed:
+`undoUnavailable` starts with the path, and an undo id may restore only some of
+a call's paths.
+
+### Security
+
+- **UNC and device paths are refused before any filesystem call.** On Windows, the access-grant check on a path such as `\\server\share\x.txt` touched it first, which could connect to the named host and send the user's NTLM credentials. Paths outside the allowed roots on a share or under `\\?\` or `\\.\` now answer `ACCESS_DENIED` without a connection or a prompt, and the refusal says to configure the share as a root, and a client's workspace root on a share is no longer added. A share configured as a root keeps working.
+- **A link to a network path is refused before it is followed.** On Windows, a symlink in a root pointing at `\\server\share\x.txt` was resolved by every validation, including a plain `list`, which could connect to the named host and send the user's NTLM credentials. Such a link, or a path through it, now answers `ACCESS_DENIED` without opening the target, and `list` counts it as inaccessible, unless the target is inside a configured root. The link itself can still be deleted or moved on one drive; deleting the link itself, or a folder that holds one, cannot be undone (`not undoable: <path>: a link to a network path`). Copying a folder that holds one is refused, and so is moving either to another drive, because that copies. Some routes stay open and can still contact the host: a link to a mapped drive, the folder check of an undo dry run on a journaled path, and a glob that names a link after a wildcard when its name has no ASCII letter, digit or `_` (`*/日本/*`). A glob whose literal leading folders pass through such a link answers `ACCESS_DENIED`.
+- **`--walk-cwd` no longer opens a linked project marker.** The startup walk for a `.git`, `package.json` or `pyproject.toml` followed a marker that was a link to a network path, which could connect to the named host before any tool call. A linked marker no longer counts.
+- **More private keys and credential files are blocked.** `.envrc`, `*.ppk`, `*.jks`, `*.keystore`, `*.p8`, `.dockercfg`, `.s3cfg` and `.htpasswd` were readable, though the README says private keys and cloud credentials are blocked. They now answer `ACCESS_DENIED`. `--allow` lifts one, for example `--allow debug.keystore`.
+- **More secret files are blocked by default.** The built-in list gains `.git/config`, `.git/modules/**/config`, `.yarnrc.yml`, `.config/gh/hosts.yml`, `.azure/**`, `.config/gcloud/**`, `*.tfstate` and `*.tfstate.*`. Reads of these files that worked now refuse; `--allow` lifts them. A recursive delete of a folder holding one of them cannot be undone, so deleting a git repo now warns and is `not undoable: <path>: contains protected files`.
+- **Whole credential folders are blocked by default.** `.ssh/**`, `.gnupg/**`, `.aws/**` and `.kube/**` block every file under them, not only the listed names, so `.ssh/config`, `.aws/sso/cache/*.json` and `.kube/cache/token` now refuse. `.vault-token`, `.terraform.d/credentials*` and `.cargo/credentials*` are blocked too. `.aws/credentials`, `.aws/config` and `.kube/config` are covered by the folder patterns. To read one file in these folders, relieve it with `--allow` (or `FS_ALLOWLIST`), for example `--allow .ssh/known_hosts`. Renaming a credential folder such as `.kube` is now refused, since its entries would lose protection.
+- **Dry runs refuse read-only roots.** `edit`, `patch` and `replace_text` with `dryRun` previewed changes that the live call refuses under `--read-only-root`, including through a hard link. They now answer the same refusal.
+- **Grants refuse more unsafe folders.** `~/.config`, which holds `~/.config/gcloud`, could be offered, and so could `~/.azure` and `~/.config/gh`. On Linux, so could `/proc`, `/sys`, `/dev` and `/boot`, and `/proc/self/environ` holds the server's API key. These are now refused. Existing folders under `~/.config` stay grantable, but a folder there that does not exist yet is refused, because the nearest existing folder is `~/.config`.
+- **A root can no longer be removed through its parent.** Deleting an allowed root was refused, but deleting or moving a folder that contained one was not. With roots `/w` and `/w/sub/proj`, deleting `/w/sub` removed the second root. It is now refused, as it already was for a folder that contains a read-only root.
+- **Path completion hides names denied under their real path.** Completion checked the deny list only under the spelling the client typed, so a root reached through a link could show names that `list` hides. File contents were not exposed.
+
+### Changed
+
+- **`search_text`, `find_files` and `replace_text` name the default-named folders they skipped.** A `needle` in `build/gen.ts` read as "No matches" with no hint that `build` is skipped by default. The text now adds `// skipped 1 folder by default name (build); pass includeIgnored: true to search it.`, naming up to five folders. `replace_text` says to name the folder as `path` instead, because `includeIgnored` would run the replacement again on files it already changed. It stays silent for dot-folders and for folders `.gitignore` already ignores, and a zero-match hint no longer competes with it.
+- **`edit` has the tool deadline and an `oldText` cap.** `edit` now times out after `--tool-timeout` like `replace_text`, and an `oldText` over 1 MiB (1,048,576 characters) gets a validation error.
+- **`patch` refuses work it cannot finish in time.** jsdiff cannot be interrupted and its cost grows with file lines times diff lines, so a call over 10,000,000 (file lines x diff lines) now answers `TOO_LARGE` before applying, under `dryRun` too; patch fewer lines at once or use `edit`. The `diff` argument is capped at 1 MiB (1,048,576 characters) and a longer value fails validation.
+- **Binary refusals have their own error code, `BINARY_FILE`.** `read`, `edit`, `patch` and `diff` refusing a binary file (`Binary file detected.`) answered `INVALID_INPUT`. They now answer `BINARY_FILE`, so a client can tell the refusal apart without matching the message, and the code carries recovery advice. A UTF-16 file still answers `INVALID_INPUT`.
+- **`filesScanned` means every file a scan ruled on.** `search_text` left out files over the size limit, and `find_files` repeated its match count; both now report the same count as `replace_text`.
+- **`search_text` names binary skips.** Its text gains `// skipped N binary files; results may be incomplete.`, and a search where every file was skipped as binary no longer guesses at the pattern on zero matches.
+- **`replace_text` reports skips in the same line.** The `· N binary skipped`, `· N too large skipped` and `· N inaccessible skipped` segments become one `// skipped ...` line.
+- **A named file that cannot be scanned fails the call.** `search_text` on a named binary or too-large file answered `No matches`; it now refuses, as it does for a named file with a line too long for a regex search. `replace_text` refusing a named file now answers with tool error text and no `results` row, using the refusals `read` and `edit` give: `BINARY_FILE`, `File too large for replace_text`, and the UTF-16 advice.
+- **`replace_text` matches case by default.** Renaming `getUser` to `fetchUser` also rewrote `GetUser` and `GETUSER`. `caseSensitive` now defaults to `true`, and passing `false` restores the old behaviour. `search_text` still ignores case by default, so a pattern it finds can match nothing here.
+
+### Removed
+
+- **`replace_text` no longer accepts `maxResults`.** The deprecated alias is gone, and passing it fails validation. Use `maxMatches`.
+
+### Fixed
+
+- **One path that can't be undone no longer drops undo for the whole call.** In `delete`, `replace_text`, `edit`, `create` and `move`, one path that could not be saved, for example one too large to keep, cleared the undo of every other path in the call, and the reason named none of them. Each path now keeps its own undo, and the result names what was lost: `· undo <id> · not undoable: <path>: <reason>`, with several paths joined by `; `. `undoUnavailable` now starts with the path, also when a call has one path, as a bare name unless another path in the call shares it, so an undo id may restore only some of a call's paths. Undo keeps a folder that a path it can't restore still uses. A failure that changed nothing no longer reports `not undoable`. A cross-device move now reads `a move across devices is not undoable yet`. A copy still reports `copies are not undoable yet` for the whole call.
+- **A cancel during a recursive `delete` keeps the folder.** The delete first saves the tree for undo, and a cancel that landed during that save was ignored, so the folder was removed anyway. It now stops before removing anything, and that path offers no undo. A sibling already deleted keeps its own.
+- **A failed `copy` keeps what it would have replaced.** `move` with `copy: true` and `overwrite: true` removed a destination file before copying over it, so a failure lost its old bytes, also for one file inside a folder merged into an existing folder. Each file now goes to a temporary sibling and is renamed into place, and a failure leaves the old bytes and no temporary file.
+- **A failed batch item says why in the text.** A model reads the tool text and does not see `_meta`, so a failed `move` or a multi-item `edit` or `delete` gave no reason. Up to three failures now print as `// <path>: <CODE> <message>`, as `replace_text` already did.
+- **`create` on a folder fails without asking.** A path that is a folder got an "already exists. Overwrite it?" prompt it could never honour, and the write failed after a yes. It now answers `NOT_FILE` at once, with or without `overwrite: true`, and the other entries in the call still run.
+- **Fewer 502s behind a reverse proxy.** Idle HTTP connections closed after 5 s, so a proxy with a longer idle timeout could reuse one the server had already closed. They now stay open 65 s, past the 60 s default of AWS ALB and nginx. The 10 s limit on sending request headers is unchanged.
+- **Appending to a large file no longer scans it.** Every `create` append counted the whole file's lines for its result, while holding the file's write lock: 5.9 s on a 2 GiB log, for an append that took 3 ms. Past the size limit (`FS_MAX_FILE_SIZE`) the count is skipped and `lineCount` is 0.
+- **Moving a large folder to a new location is fast again.** The pre-move walk re-checked every entry against the disk although the destination did not exist, so 8,000 files took 14.8 s. A missing destination now skips the per-entry disk checks; read-only and sensitive-file rules still apply to every entry.
+- **A large `delete` no longer freezes the server.** The check for a path inside another path in the batch compared every pair, taking 585 ms of blocked time at the 1,000-path limit. It now groups paths by parent chain and finishes in a fraction of that, with the same refusals.
+- **`edit` no longer blocks the server on a repetitive file.** On a large repetitive file that never matched, the `ignoreWhitespace` walk, and the exact search for a long `oldText` without whitespace, ran for seconds without yielding, so a cancel could not land and every client stalled. The search now yields to the event loop, honours cancel and times out at the tool deadline, leaving the file unchanged. A cancel or deadline also ends the wait behind another writer of the same file, for `edit`, `patch` and `replace_text`.
+- **The tool text says a missing path needs a single allowed root.** `list`, `find_files`, `search_text` and `replace_text` described the first allowed root as the default for an omitted path. With several roots and no path the call is refused, so the descriptions now name the default only for a single root.
+- **A batch cut off by a deadline names what it finished.** When the deadline or a cancel fired before the last items of an `edit`, `create`, `read` or `stat` batch started, the call answered with the error alone, so a client could not tell which files were already written. It now returns every finished result, and each item that never started fails with its own error.
+- **Re-running a stopped `replace_text` no longer applies it twice without warning.** A live run writes as it scans, so a stop at the match cap or `maxFiles` left files rewritten, and the text said only to raise the cap. A stop of any kind now names the files already rewritten and warns that re-running applies the replacement to them again. Dry runs do not warn.
+- **Writes keep a file's owner where the server is allowed to.** A write replaces the file with a new one, which belonged to the server's user. A server running as root turned other users' files into root's, locking them out of a 0600 file. It now restores the owner and group when it can. POSIX ACLs, extended attributes and Windows ACLs are still not carried over.
+- **Writes reach the disk before they replace a file.** New content is flushed before the rename, so a crash cannot leave the name on an empty file. Large `replace_text` runs may take a little longer.
+- **Files with very long names can be rewritten.** A name of 239 or more characters left no room for the temporary name, so `edit`, `patch`, `replace_text` and an overwrite failed on a file that exists, with an error naming a file the caller never asked about.
+- **A recursive delete says when it would remove protected files.** A folder holding a file on the secret-file list asked only "and all its contents?", though listings hide those files and the delete cannot be undone. The confirmation now says both. The delete still proceeds when approved. A folder that cannot be fully inspected refuses the delete instead.
+- **Regex search no longer exhausts its engine on non-UTF-8 files.** `search_text` sized the engine's input by a file's raw bytes, so a file of about 2.8 MiB or more of mostly invalid bytes aborted the engine, lost that file's matches, and reported it as inaccessible. Each abort also shrank what the engine could take until restart, until regex search failed on small files. The size is now measured after decoding. If the engine still runs out of memory, a walked file counts as too large and a named file answers `TOO_LARGE` with advice.
+- **Declining a folder request no longer loops.** A call that declined a folder outside the roots and also needed another confirmation, such as an overwrite, asked both questions again for 10 rounds and then failed with nothing written. It now asks each once, writes what was approved, and fails the declined path with `ACCESS_DENIED`.
+- **An unsupported charset answers 415, not 500.** A request sent with `charset=latin1` looked like a server fault and logged an error.
+- **The bearer scheme name is case-insensitive.** `bearer <key>` with a valid key answered 401; the HTTP standard treats the scheme name as case-insensitive.
+
+## [2.15.0] - 2026-11-02
+
+A correctness release. Directory transfers recheck the sensitive-file policy
+when they run, and all transfer rules now live in one place. No tool or input
+field changed. Before upgrading, read Changed: `replace_text` can now refuse
+`TOO_LARGE`, `move` accepts a link it used to refuse, and `copy` with
+`overwrite: true` can now cancel. Read Fixed for the `move` that now cancels
+when its source link changes.
+
+### Security
+
+- **Directory transfers recheck protection when they run.** A `move` or `copy` of a directory walked it for protected entries only while planning, so an entry added while a confirmation was open could leave the sensitive-file policy's protection. The walk now runs again just before the transfer, and such an entry fails with `ACCESS_DENIED`.
+
+### Changed
+
+- **`move` renames a link whose target fails validation.** A symlink pointing outside the roots or at a sensitive file now moves as itself, where it failed with `ACCESS_DENIED`. The target is not touched, and reading through the link is still refused.
+- **`copy` with `overwrite: true` cancels if the destination was replaced.** A destination replaced by another entry after planning now fails with `CANCELLED`, where it was overwritten.
+- **`replace_text` can refuse `TOO_LARGE` for some literal needles.** A case-sensitive literal needle containing U+FFFD or a lone surrogate now goes to RE2, as `search_text` does. A file over RE2's 4 MiB input limit now fails with `TOO_LARGE`, where it was a silent no-match.
+- **Dependencies.** `ignore` is 7.0.14. The lockfile now resolves `@hono/node-server` to 2.1.6, up from 1.19.17, within the range `@modelcontextprotocol/node` allows.
+- **`SECURITY.md` states what the server does not protect against.**
+
+### Fixed
+
+- **`move` cancels when its source link changed after planning.** A link retargeted between planning and the rename could be renamed over the file it then pointed at. It now fails with `CANCELLED`.
+- **`replace_text` agrees with `search_text` on a lone-surrogate needle.** The raw-byte search matched a literal U+FFFD in the file and claimed a file the replace pass could not change. It now reports no matches.
+
+## [2.14.0] - 2026-11-01
+
+A feature release. Read-only roots let one folder stay readable while the rest
+of a root stays writable, and `list_roots` reports them. The dry-run preview
+of `undo` now matches the live run for hard-linked files. Nothing in this
+release requires action when upgrading: read-only roots are opt-in. Under
+Fixed: an `undo` dry run over a hard-linked file under a read-only directory
+now fails with `ACCESS_DENIED`, as the live undo already did.
+
+### Added
+
+- **Per-root read-only mode.** `--read-only-root <dir>` (repeatable) or `FS_READ_ONLY_DIRS` (`:`-separated on macOS and Linux, `;` on Windows) marks a folder, including a subtree of a writable root, as read-only. Writes, moves, and deletes under it are refused, and the folder stays readable. Copying out of it is allowed; moving out of it, deleting a parent that contains one, and copying onto one are refused. The mcpb bundle takes the list as a delimited string setting.
+- **`list_roots` reports read-only directories.** The result carries `readOnlyDirs`, and the tool description now says so.
+
+### Fixed
+
+- **The `undo` dry run models hard links by shared inode.** The preview treated each path as its own file, so a previewed write through one hard-linked name was invisible at the other names and minted an identity the live undo keeps. In-place writes now keep the identity, as the live run does. (#156)
+- **The `undo` dry run previews the read-only hard-link refusal.** A multiply-linked file under read-only directories now reports `ACCESS_DENIED` in the preview, matching the live undo.
+
+## [2.13.0] - 2026-10-29
+
+A correctness release. Path containment and NTFS stream paths close two
+ways out of a root, writes keep every hard link of a file in step,
+`replace_text` gets Unicode whole-word matching, a strict match cap and
+CRLF-aware literals, and `edit` with `ignoreWhitespace` re-indents its
+replacement and no longer runs out of memory on large input. Before
+upgrading, read under Security: Windows now refuses any path with a `:`
+after its root. Under Changed: a `wholeWord` regex needle no longer matches
+at `^` or `\A`. Under Fixed: `replace_text` on a named file now honors an
+explicit `maxMatches`; `edit` refuses an `oldText` holding a lone
+surrogate; and a write to a read-only hard-linked file now fails with
+`EACCES`.
+
+### Security
+
+- **Path containment no longer folds non-ASCII case.** On Windows and macOS, a sibling folder whose name differs from a root only by a character JavaScript folds but NTFS does not (U+212A Kelvin sign, U+017F long s) passed the containment check, so every tool could read, write and delete outside the root. Containment now folds `A-Z` only.
+- **Paths naming an NTFS alternate data stream are refused on Windows.** Before, `move` with `copy: true` could write a hidden `file.txt:stream`, and `create` failed with a raw `EINVAL` naming its temp file. Now every tool answers `INVALID_INPUT`, including reads of `file.txt::$DATA`, which used to alias `file.txt`.
+
+### Changed
+
+- **A `wholeWord` regex needle no longer matches at `^` or `\A`.** With `isRegex` and `wholeWord`, an anchor to the start of the text never matches now, so such a needle replaces nothing.
+
+### Fixed
+
+- **`edit` with `ignoreWhitespace` no longer runs out of memory on large input.** The whole oldText was compiled into one RE2 pattern inside re2-wasm's fixed 16 MB heap, so a 3,000-line oldText, or a 9 MB file with a one-line oldText, failed with "Cannot enlarge memory arrays". Matching now needs no regex. A non-breaking space in oldText now also matches one in the file.
+- **`edit` refuses an `oldText` holding a lone surrogate.** Such an oldText matched half of a surrogate pair in the file and left the other half behind, in exact mode too. It is now an input error.
+- **`edit` with `ignoreWhitespace` no longer copies a byte order mark onto new lines.** A file-leading BOM counted as indentation, so re-indented newText lines each began with U+FEFF.
+
+- **`replace_text` `wholeWord` finds the regex alternative that fits.** With `isRegex`, `foo|foobar` replaced nothing in `foobar`: the first alternative failed the word boundary, and the second was never tried. The boundary is now part of the pattern, so every alternative is considered.
+- **`edit` with `ignoreWhitespace` re-indents a large block in linear time.** Each newText line was compared with every indent of oldText, so a block of thousands of lines took quadratic time. Each line now looks up its indent once. The result is unchanged.
+- **Default-excluded folders are hidden only under their ASCII spelling.** A folder such as `.svelte-kit` spelled with the Kelvin sign (U+212A) was treated as excluded and skipped in walks, even though it is a different name. Only `A-Z` now fold for the exclusion list.
+- **A glob with an unmatched `[` matches only the literal name.** On Windows and macOS, `[abc.txt` was folded into a character class that matched `abc.txt`. The unclosed `[` now stays literal.
+- **A cancelled write to a hard-linked file no longer goes through.** Cancellation was checked only before the file was opened, so a write cancelled while the file was open still truncated it and wrote the new bytes. The check now also runs before the truncate, so both links keep their old content.
+- **Concurrent writes through two links of one file no longer mix.** Writes through different names of a hard-linked file could interleave their truncate and write, leaving `BAAA` for a write of `AAAA` and one of `B`. In-place writes to one file now run one at a time, so the file ends with one of the two whole contents.
+- **`replace_text` transforms a hard-linked file once per run.** Walking two names of one file rewrote its bytes twice, so `x` became `xxx` where the dry run had previewed `xx`. Each file is now handled once, through its first name, and the dry run reports what the live run does.
+- **`replace_text` refuses a replacement that would grow a file past the max file size.** A ``$` `` or `$'` expansion, or a replacement longer than its match, could turn a 44 KB file into tens of MB. Such a file now fails with `TOO_LARGE` and stays unchanged, in dry runs too. The scan stops building the result as soon as it crosses the limit.
+- **`move` with a missing source reports `NOT_FOUND`.** Before, it reported `ACCESS_DENIED` "Move failed for ..." and suggested `list_roots`. `copy: true` already reported `NOT_FOUND`.
+- **`create` measures its size cap in UTF-8 bytes.** Before, it counted UTF-16 units, so a file of multibyte text could be up to 3 × `FS_MAX_FILE_SIZE` bytes, and `read` and `edit` then refused it. The per-file and combined-batch caps now count the bytes written to disk, and the batch refusal says "bytes" instead of "characters".
+- **A batch `read` with `head`, `tail` or `startLine`/`endLine` charges each slice the bytes it returns.** Before, it charged the whole file's size, so a slice of a file over the 512 KiB batch budget was skipped as `TOO_LARGE`, with advice to use the `head`/`tail` options it already used.
+- **`edit` with `ignoreWhitespace` keeps the file's indentation.** The flexible match absorbed the matched lines' indentation, and newText was spliced in as written, so a block written at a different indentation came out mis-indented. newText lines are now re-indented to the matched lines, using the file's own tabs or spaces. Blank lines between matched lines are still part of the match; the schema description now says so.
+- **`edit` no longer reports `(no change)` after an edit too large to diff.** When the line diff hit its 1-second limit, for example on a rewrite of a whole large file, the summary claimed nothing changed and a dry run showed no preview. It now reads `changed (too many lines to diff)`.
+- **Writes to a hard-linked file update every link.** `edit`, `patch`, `replace_text`, `create` with overwrite, and `undo` now write a file that has more than one hard link in place. Before, the temp-file rename gave the edited path a new inode, and the other links kept the old content. A read-only hard-linked file now fails with `EACCES` on those writes, where the old temp-file rename replaced it. A write-only (`0222`) hard-linked file is overwritten on POSIX, since the write opens write-only and needs no read permission.
+- **`find_files` matches case-insensitively on Windows and macOS, and reports on-disk names.** Before, a pattern like `Upper.txt` matched nothing when the file was `Upper.TXT`, and a result could echo the pattern's spelling instead of the file's. Patterns now match the way the filesystem does, and results carry the on-disk name. Default excludes such as `node_modules` also match any spelling there. Literal leading folders are spelled as on disk first, so `alias/*.txt` still follows a directory symlink named `alias`.
+- **`search_text` clips long match and context lines.** Before, a match on a multi-megabyte line returned the whole line, so one hit could fill the response. Match and context lines now return a 1000-character window around the match, with each cut marked by the number of characters removed.
+- **`replace_text` with the default `caseSensitive: false` no longer times out on large files.** A literal search pattern of ASCII text is now matched natively, folding case exactly as RE2 does, so a 3 MB file with hundreds of matches is rewritten in milliseconds instead of stopping at the deadline with `0 match(es)`. Such searches also no longer refuse files over 4 MiB as too large for a regex replace.
+- **`replace_text` `maxMatches` is a strict bound.** Before, the cap was checked only between files, so a file with more matches than the cap was rewritten in full, files already in flight all counted, and a named file ignored the cap; none of that set `stoppedReason`. Now at most `maxMatches` matches are replaced, in walk order, and the run stops mid-file with `stoppedReason: 'maxMatches'`. This is a behavior change for named files: a `path` that names one file now honors an explicit `maxMatches` and may leave later matches unreplaced. A named file without `maxMatches` still replaces every match.
+- **`replace_text` literal text follows a CRLF file's line endings.** In a file whose every newline is CRLF, LF in a literal `searchPattern` and `replacement` is now converted to CRLF, as `edit` already does. Before, `"a\nb"` matched nothing there, and an LF replacement wrote mixed line endings. `isRegex` patterns are still taken as written; use `\r?\n` to match either ending.
+- **`replace_text` `wholeWord` uses Unicode word boundaries.** Before, the match ignored non-ASCII letters and punctuation edges, so `café` matched inside `cafés` and `-x` matched inside `a-x`, and standalone words were skipped. Letters, digits, combining marks and `_` now count as word characters in any script.
+- **`replace_text` `wholeWord` finds a match right after another.** With `-x-`, `-x--x-` gave `X-x-` instead of `XX`: the second match needed the first match's final `-` as its leading boundary, and the search had already moved past it. Adjacent whole-word matches separated by the needle's own trailing punctuation are now all replaced, including a repeat right after a match at the very start of the text (`--` with `-` gives `XX`).
+- **`move` renames a symlink under a non-ASCII case-only respelling.** On Windows and macOS, `move` of `É-link` to `é-link` did nothing: the two spellings were not seen as one entry, so the move was taken as a self-move. Same-entry spellings are now recognised by file identity, when they differ only in case.
+
+## [2.12.1] - 2026-10-29
+
+A patch release with one output fix. No caller needs to adapt.
+
+### Fixed
+
+- **`list` with `includeSizes` spells `directories` in its totals line.**
+  Before, it printed `directorys` for every count other than 1.
+
+## [2.12.0] - 2026-10-28
+
+A hardening release. Overwrite and delete prompts catch an entry swapped
+while they are open, a cross-device `move` stages its copy, and the scanning
+tools report what they skipped and why. Before upgrading, read under
+Changed: `replace_text`'s match cap is now `maxMatches` and its stop reason
+reads `'maxMatches'`; a cross-device `move` onto an existing directory now
+refuses where it merged; `create` reports a file that appears during
+confirmation as `CANCELLED`; `search_text` skips binary files it searched
+before, and `replace_text` counts a binary or oversized file as skipped
+where it failed; and `list` returns a partial result on timeout where it
+failed.
+
+### Security
+
+- **`move`, `copy` and `create` ask again when a destination is replaced
+  while the overwrite prompt is open.** Before, the call overwrote whatever
+  now sat at the destination, not the file you were asked about. A second
+  replacement refuses that entry.
+- **`create`, `move` and `copy` refuse an entry replaced after you approved
+  overwriting it.** Before, a file swapped in between the approval and the
+  write was overwritten instead of the one you were asked about.
+- **`delete` refuses any entry replaced after it was planned.** Before, a
+  socket or FIFO swapped in between planning and deletion skipped the
+  identity check and was deleted though no one had approved it.
+- **`delete` asks again for a directory that was replaced while the prompt
+  was open.** Before, the call failed that entry.
+
+### Changed
+
+- **`replace_text`'s match cap is `maxMatches`.** Before, it was `maxResults`,
+  which is a page size in every other tool.
+- **`replace_text` reports `stoppedReason: 'maxMatches'` when it hits its
+  match cap.** Before, it reported `'maxResults'`.
+- **A cross-device `move` copies into a temporary sibling and renames it
+  into place.** A move onto an existing directory now refuses, as a
+  same-device move does; before, the trees were merged. A copy that fails
+  part-way leaves nothing at the destination; before, it left a partial
+  tree. Undo of a cross-device move still fails with `EXDEV`.
+- **`create` reports a file that appears while its confirmation is open as
+  `CANCELLED`.** Before, it reported `INVALID_INPUT`, as if the call were
+  malformed.
+- **Write tools over stdio link every file stdio can read back.** Before,
+  `create` with `append` linked only text files under about 1.7 MB, and a
+  binary file got no link in the last 64 KiB under the limit.
+- **`list` returns what it found when it times out.** Before, it failed with
+  `TIMEOUT`.
+- **`search_text` skips every file `read` calls binary.** Before, it
+  skipped only a file with a NUL byte, so it searched a PDF or a short
+  Latin-1 file that `read`, `edit` and `replace_text` refuse. A file
+  whose first 512 bytes are text is still searched, its later bad bytes
+  read lossily.
+- **`replace_text` counts a binary file in `skippedBinary` whether or not
+  the text appears in it.** Before, it counted one only when the search
+  text matched its bytes, and in regex mode a binary file over 4 MiB failed
+  with `TOO_LARGE`. A binary file you name now fails with `INVALID_INPUT`
+  even when nothing in it matches.
+- **`replace_text` counts a file over the text size limit in
+  `skippedTooLarge`, as `search_text` does.** Before, each one was a
+  `TOO_LARGE` failure row, and a run with nothing else to change reported
+  an error. A file you name still fails with `TOO_LARGE`.
+
+### Deprecated
+
+- **`replace_text`'s `maxResults`** is read as `maxMatches`. Use `maxMatches`;
+  `maxResults` is removed in the next release.
+
+### Fixed
+
+- **get-help and `internal://instructions` give the right TOO_LARGE advice
+  for the stdio message limit.** Before, they advised only head/tail, which
+  can't return a media or binary file, and named the file size limit in MB.
+- **`edit` with `dryRun` reports the file's own modified time.** Before,
+  `modified` was the time of the preview, although nothing was written.
+- **`replace_text` stats each file right after it writes it.** Before, it
+  stat'd only the first changed file, after the whole scan, so its link's
+  `lastModified` could be a later writer's.
+- **`create` with `append` reports the write time when it cannot stat the
+  file afterwards.** Before, `modified` read 1970-01-01.
+- **`read` over stdio no longer offers a link that `resources/read`
+  refuses.** Before, a slice of a text file just under the 10 MiB file size
+  limit came back with a `resourceUri` and a `resource_link` that failed with
+  `TOO_LARGE`. The same held for a slice of an SVG over about 7.3 MiB, which
+  `resources/read` returns as base64.
+- **`find_files`, `search_text`, `replace_text` and `list` count the entries
+  and directories they could not read in `skippedInaccessible`.** Before, an
+  unreadable folder looked empty and `list` skipped such entries without a
+  word; `replace_text` skipped most of them without a word and reported a file
+  it was denied permission to read as a failure.
+- **`replace_text` returns its files and diff in walk order.** Before, they
+  came back in a different order from one run to the next.
+- **`replace_text` honours `maxFiles` in walk order and no longer spends it on
+  entries it skips.** Before, a skipped file used up a slot.
+- **`search_text` on a file you name but cannot read fails with the reason.**
+  Before, it returned an empty result.
+- **A pending entry that disappears while the prompt is open no longer fails
+  the whole call.** In `move`, `copy`, `create` and `delete`, that entry gets
+  its own result and the rest proceeds.
+- **A destination or directory that becomes pending while the prompt is open
+  is asked about again.** Before, it failed the whole call.
+- **One confirmation reissues its question at most once.** Before, a
+  reprompt cleared the flag that stops a second reissue, so a client that
+  kept answering in a shape the SDK drops saw four rounds; a confirmation now
+  runs three rounds at most.
+- **`list` reports `stoppedReason: 'maxResults'` in `_meta` and in the
+  externalized tree when it stops at its entry cap.** Before, only the text
+  trailer said so.
+- **`find_files` reports `stoppedReason: 'maxResults'` only when a match
+  past its result cap was dropped.** Before, a search that matched exactly
+  as many files as the cap was reported as truncated.
+- **`find_files`, `search_text`, `replace_text` and `list` report
+  `'timeout'` only when the deadline cut work short.** Before, a deadline
+  that fired after every entry had finished turned a complete run into a
+  timeout, and `replace_text` said it stopped early.
+- **The constraints help text states the file size limit in MiB with one
+  decimal.** Before, it was floored to whole MB: a `FS_MAX_FILE_SIZE` of
+  10.5 MiB read as `10 MB`; it now reads `10.5 MiB`.
+
+## [2.11.0] - 2026-10-24
+
+A security release. On Linux, tools refuse a path swapped for a symlink
+while they check it; on macOS, grants refuse system folders reached by their
+real path; and the MCP SDK moves to 2.4.0. Before upgrading, read the
+`create` and `move` entry under Security if you script either tool: a
+destination whose stat fails for a reason other than "not found" now needs
+confirmation. On Linux, a file literally named with a trailing ` (deleted)`
+is now refused by `stat` and `list` sizes, as reads already refuse it.
+
+### Security
+
+- **A path swapped for a symlink while a tool checks it is refused on
+  Linux.** `stat`, and every tool that checks a file's size or type before
+  acting (`move`, `edit`, `read`, `list` with sizes, resource reads), now stat
+  an open descriptor that is re-checked against the allowed folders. A parent
+  directory swapped for a symlink out of the roots is refused with
+  `ACCESS_DENIED`, and a file swapped for a symlink with
+  `SYMLINK_NOT_ALLOWED`. Before, the stat could describe the outside file.
+  FIFOs and files without read permission stat as before.
+- **`create` and `move` ask before overwriting a destination they cannot
+  stat.** A destination whose stat failed for any reason other than "not
+  found" used to count as absent, so it could be overwritten without the
+  usual confirmation. This applies on every platform, including Windows
+  lock errors.
+- **A grant can no longer reach a system folder by its real path on
+  macOS.** `/etc` there is a link to `/private/etc`, and the grant check
+  compared the resolved path against `/etc` only, so a folder link that
+  resolved into `/etc` was offered for access. Each system folder now also
+  counts by its real path, so `--allow-cwd` from `/private` itself is
+  refused too.
+
+### Changed
+
+- **MCP SDK 2.4.0.** `@modelcontextprotocol/server` and the test client move
+  from 2.3.1 to 2.4.0, and `@modelcontextprotocol/node` from 2.1.1 to 2.1.2.
+  The server uses none of the SDK's new features, such as the Skills
+  extension: the advertised tools, prompts, resources and capabilities are
+  unchanged. `@modelcontextprotocol/express` 2.0.2 is unchanged (latest).
+
+### Removed
+
+- **Smithery publishing.** Releases no longer update the Smithery listing.
+  Smithery's API has refused every server update since 2.10.0 and shuts
+  down on 2026-10-31, along with its CLI and API keys. Each release still
+  ships to npm, GHCR, the MCP Registry and the `.mcpb` release asset.
+
+## [2.10.1] - 2026-10-23
+
+A fix patch. `undo` restores, previews and reports large calls correctly,
+and eight tool descriptions say more exactly what each tool does. Before
+upgrading, read the large-call `undo` entry under Fixed if you read every
+path from an `undo` result: a step now lists at most 100 paths.
+
+### Changed
+
+- **`move`, `list` and `diff` descriptions say more about how each tool
+  behaves.** `move` says that `undo` reverts a move whose result gives an
+  undo id, but never a copy. `list` says it shows one level by default. It skips
+  hidden entries unless `includeHidden` is set, and ignored ones, such as
+  `.gitignore` matches, `node_modules`, `dist`, `build`, `out` and `tmp`,
+  unless `includeIgnored` is set. It points to `find_files` for a search by
+  name pattern. `diff` says that identical files give no
+  hunks and that binary and non-UTF-8 files are refused.
+- **`search_text`, `find_files` and `stat` descriptions are clearer.**
+  `search_text` says that `searchPattern` is the text to find and that
+  `pattern` filters files by glob. `search_text` and
+  `find_files` no longer name `edit`, which `--read-only` removes. `stat` says
+  that each missing path gets its own `NOT_FOUND` entry.
+- **`edit` and `delete` descriptions are more exact.** `edit` says that
+  `path` with `edits` and `files` are two forms that exclude each other.
+  `delete` says that `undo` reverts a delete only when its result gives an
+  undo id. Before, it promised undo for every delete.
+
+### Fixed
+
+- `undo` moves a file back after an append to it. Before, undoing a move, an
+  append to the moved file and a later write to it skipped the move as
+  modified, though nothing outside the server had touched the file.
+- `undo` of a large call no longer drops a stdio connection. Each step lists
+  at most 100 paths in restore order, within 2 MiB shared by all steps;
+  skipped and failed paths are kept before restored ones, and a cut list
+  carries `truncated` and `totalResults`. Before, undoing a recursive delete
+  of tens of thousands of files restored them all and then sent a result
+  past the 10 MiB stdio message limit, which closed the connection.
+- `undo` reports progress per restored path, so a client that resets its
+  request timeout on progress no longer cancels a long restore part-way.
+- `undo` with `dryRun: true` lists what the undo then does, folders it
+  removes included. Before, after folder moves, deletes, or changes made
+  outside the server, the preview could report a file restored that the
+  undo then skipped, or skipped one the undo then restored.
+- `undo` with `dryRun: true` reads each file under the lock a write to it
+  holds. Before, a preview that overlapped an `edit` could judge a restore
+  from a half-written file.
+- `undo` with `dryRun: true` fails on the same path check as the undo.
+  Before, on Linux, when a folder's parent had become a file, the preview
+  reported a later check's error instead.
+- `undo` leaves a link that took the place of a folder the undone call
+  created, and reports that folder as skipped. Before, undoing the call
+  removed the link, on Windows a junction, in the folder's place.
+- `undo` tells apart files a batch call created together. Before, on
+  Windows two such files could share one identity, so undoing a change to
+  one could skip moving the other back.
+
+## [2.10.0] - 2026-10-23
+
+A feature release. A new `undo` tool reverts earlier calls that changed
+files, while the server runs. Before upgrading, read Changed if you parse
+the text result of a tool that changes files, or budget server memory.
+
+### Added
+
+- New `undo` tool: every call that changes files returns an undo id
+  (`· undo k3x9` in the text, `undo` in `_meta`, or in `structuredContent`
+  for `create`), and `undo` reverts one call by id, the last N calls, or
+  (stdio only) the last call. A file is restored only when its current bytes
+  still match what the tool wrote; `dryRun: true` previews the history.
+  History is in memory only and disappears when the server exits. Over
+  HTTP an id is required.
+- `FS_MAX_UNDO_BYTES` env var: memory kept for undo, default 32 MiB, 0
+  turns undo off.
+- Copies (`move` with `copy: true`) and cross-device moves report
+  `not undoable` instead of being captured.
+
+### Changed
+
+- The first line of a text result from a tool that changes files ends with
+  `· undo <id>` or `· not undoable: <reason>`, errors included. Parsers
+  that match that whole line need to allow the suffix.
+- The server keeps up to 32 MiB of replaced file content for undo by
+  default. Set `FS_MAX_UNDO_BYTES=0` to keep the old memory profile.
+- `delete` no longer describes itself as permanent; it names `undo`.
+
 ## [2.9.1] - 2026-10-16
 
 A security and fix patch. The denylist now covers the subtree of every

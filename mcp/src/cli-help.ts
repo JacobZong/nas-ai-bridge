@@ -26,6 +26,14 @@ const OPTIONS_HELP: HelpRow[] = [
     flags: '--read-only',
     desc: `Disable write tools: ${[...MUTATING_TOOL_NAMES].sort().join(', ')} (env: FS_READ_ONLY)`,
   },
+  {
+    flags: '--read-only-root <dir>',
+    desc: 'Refuse writes, moves, and deletes under this directory, even inside a writable root; repeatable (env: FS_READ_ONLY_DIRS)',
+  },
+  {
+    flags: '--read-only-roots <dir...>',
+    desc: 'Like --read-only-root for every argument after it; must come last. For hosts that pass folders as arguments',
+  },
   { flags: '--print-config', desc: 'Print the active configuration as JSON and exit' },
   {
     flags: '--log-level <level>',
@@ -50,7 +58,7 @@ const OPTIONS_HELP: HelpRow[] = [
   },
   {
     flags: '--tool-timeout <ms>',
-    desc: 'Time limit for one list, stat, read, search or replace_text call, in ms (default 5000, 1000-600000) (env: FS_TOOL_TIMEOUT_MS)',
+    desc: 'Time limit for one list, stat, read, search, edit or replace_text call, in ms (default 5000, 1000-600000) (env: FS_TOOL_TIMEOUT_MS)',
   },
   {
     flags: '--walk-cwd',
@@ -68,6 +76,10 @@ const OPTIONS_HELP: HelpRow[] = [
     flags: '--allow-missing-roots',
     desc: 'Start even if configured allowed directories do not exist (env: FS_ALLOW_MISSING_ROOTS)',
   },
+  {
+    flags: '--confine-roots',
+    desc: 'Keep client roots and approved grants inside the startup roots (env: FS_CONFINE_ROOTS)',
+  },
 ];
 
 const ENV_HELP: HelpRow[] = [
@@ -80,7 +92,7 @@ const ENV_HELP: HelpRow[] = [
   { flags: 'FS_API_KEY', desc: 'HTTP API key' },
   {
     flags: 'FS_TRUST_PROXY',
-    desc: 'Express trust-proxy setting: hop count or expression (unset = do not trust X-Forwarded-*)',
+    desc: 'Address of the reverse proxy in front: IP, CIDR or a name such as loopback; no hop counts (unset = ignore X-Forwarded-*)',
   },
   {
     flags: 'FS_ALLOW_SENSITIVE',
@@ -93,7 +105,7 @@ const ENV_HELP: HelpRow[] = [
   },
   {
     flags: 'FS_TOOL_TIMEOUT_MS',
-    desc: 'Time limit for one list, stat, read, search or replace_text call, in ms (default 5000, 1000-600000)',
+    desc: 'Time limit for one list, stat, read, search, edit or replace_text call, in ms (default 5000, 1000-600000)',
   },
   {
     flags: 'FS_ALLOWED_DIRS',
@@ -112,7 +124,15 @@ const ENV_HELP: HelpRow[] = [
     flags: 'FS_ALLOW_MISSING_ROOTS',
     desc: 'Start even if configured allowed directories do not exist ("true" or "1" enables this)',
   },
+  {
+    flags: 'FS_CONFINE_ROOTS',
+    desc: 'Keep client roots and approved grants inside the startup roots ("true" or "1" enables this)',
+  },
   { flags: 'FS_READ_ONLY', desc: 'Disable write tools ("true" or "1" enables this)' },
+  {
+    flags: 'FS_READ_ONLY_DIRS',
+    desc: 'Read-only dirs: colon-separated (Unix), semicolon-separated (Windows); writes, moves, and deletes under them are refused',
+  },
   {
     flags: 'FS_ALLOWED_HOSTS',
     desc: 'Comma-separated Host header values to accept (HTTP transport)',
@@ -123,16 +143,20 @@ const ENV_HELP: HelpRow[] = [
   },
   {
     flags: 'FS_ALLOW_UNRESTRICTED_HOSTS',
-    desc: 'Bind a wildcard host with no Host validation, accepts the risk ("true" or "1" enables this)',
+    desc: 'Bind a wildcard host without Host validation and accept the risk ("true" or "1" enables this)',
   },
   { flags: 'FS_PUBLIC_URL', desc: 'Resource identifier URL for RFC 9728 discovery' },
   {
     flags: 'FS_RATE_LIMIT_RPM',
-    desc: 'Per-client-IP requests/min (default 120 authenticated, 6000 keyless loopback; 1–100000)',
+    desc: 'Requests per minute per client IP (default 120 with an API key, 6000 keyless loopback; 1-100000)',
   },
   {
     flags: 'FS_MAX_WATCHERS',
-    desc: 'Max concurrent file watchers (default 256, 1–4096)',
+    desc: 'Max concurrent file watchers (default 256, 1-4096)',
+  },
+  {
+    flags: 'FS_MAX_UNDO_BYTES',
+    desc: 'Bytes of file content kept for undo (default 32 MiB, 0 disables)',
   },
   { flags: 'NO_COLOR', desc: 'Any value disables ANSI color output' },
   {
@@ -147,6 +171,7 @@ const EXAMPLES_HELP = [
   '$ filesystem-mcp /project/src /project/tests --allow-cwd',
   '$ filesystem-mcp --port 3000 /path/to/allowed/dir',
   '$ filesystem-mcp --read-only /data/readonly',
+  '$ filesystem-mcp --read-only-root /data/refs /workspace',
   '$ filesystem-mcp --print-config /project',
 ];
 

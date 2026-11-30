@@ -1,15 +1,5 @@
 import { homedir, platform } from 'node:os';
-import {
-  basename,
-  delimiter,
-  dirname,
-  join,
-  parse,
-  relative,
-  resolve,
-  sep,
-  win32,
-} from 'node:path';
+import { delimiter, join, parse, relative, resolve, sep, win32 } from 'node:path';
 
 // ─── Shared primitives (no intra-package imports; every core module may import this) ──
 
@@ -82,9 +72,12 @@ const HOMEDIR = homedir();
 
 const RESERVED_DEVICE_NAMES = new Set<string>([
   'CON',
+  'CONIN$',
+  'CONOUT$',
   'PRN',
   'AUX',
   'NUL',
+  'COM0',
   'COM1',
   'COM2',
   'COM3',
@@ -94,6 +87,7 @@ const RESERVED_DEVICE_NAMES = new Set<string>([
   'COM7',
   'COM8',
   'COM9',
+  'LPT0',
   'LPT1',
   'LPT2',
   'LPT3',
@@ -103,6 +97,13 @@ const RESERVED_DEVICE_NAMES = new Set<string>([
   'LPT7',
   'LPT8',
   'LPT9',
+  // Win32 maps superscript digits 1-3 (Latin-1) to device numbers.
+  'COM¹',
+  'COM²',
+  'COM³',
+  'LPT¹',
+  'LPT²',
+  'LPT³',
 ]);
 
 /**
@@ -114,8 +115,8 @@ export const trimTrailingDotsAndSpaces = (segment: string): string => segment.re
 
 function getReservedDeviceName(segment: string): string | undefined {
   const trimmed = trimTrailingDotsAndSpaces(segment);
-  const withoutStream = trimmed.split(':')[0] ?? '';
-  const baseName = (withoutStream.split('.')[0] ?? '').toUpperCase();
+  // Win32 also ignores spaces before the extension: `NUL .txt` opens NUL.
+  const baseName = (trimmed.split(/[.:]/u)[0] ?? '').trimEnd().toUpperCase();
   return RESERVED_DEVICE_NAMES.has(baseName) ? baseName : undefined;
 }
 
@@ -128,6 +129,18 @@ export function getReservedDeviceNameForPath(requestedPath: string): string | un
     }
   }
   return undefined;
+}
+
+/**
+ * True when a component after the root ends in `.` or a space. Node creates
+ * such names verbatim, but Explorer and cmd strip them or cannot open them.
+ * `.` and `..` are not names.
+ */
+export function hasTrailingDotOrSpace(requestedPath: string): boolean {
+  return requestedPath
+    .slice(win32.parse(requestedPath).root.length)
+    .split(/[\\/]/u)
+    .some((c) => c !== '.' && c !== '..' && /[. ]$/u.test(c));
 }
 
 export function isWindowsDriveRelativePath(requestedPath: string): boolean {
@@ -148,14 +161,27 @@ export const isWindowsDrivePath = (requestedPath: string): boolean =>
   /^[A-Za-z]:/u.test(win32.parse(requestedPath).root);
 
 /**
+ * True when a ':' follows the path's root, i.e. an NTFS alternate data stream
+ * (`a.txt:s`, `a.txt::$DATA`). win32.parse keeps the drive colon of `C:\`,
+ * `\\?\C:\` and `\\.\C:\` inside the root, so only stream colons are seen.
+ */
+export const hasAlternateDataStream = (requestedPath: string): boolean =>
+  requestedPath.slice(win32.parse(requestedPath).root.length).includes(':');
+
+/**
  * A drive path this host refuses before resolving it: drive-relative anywhere,
  * and any drive path where the host is not Windows.
  */
 export const isUnresolvableDrivePath = (requestedPath: string): boolean =>
   IS_WINDOWS ? isWindowsDriveRelativePath(requestedPath) : isWindowsDrivePath(requestedPath);
 
+// A filesystem call on such a path can open a connection to the named host and send the user's NTLM credentials.
+export const isUncOrDevicePath = (normalizedPath: string): boolean =>
+  IS_WINDOWS && normalizedPath.startsWith('\\\\');
+
 export function expandHome(filepath: string): string {
-  if (filepath === '~' || filepath.startsWith('~/') || filepath.startsWith('~\\')) {
+  // A backslash is a filename character on POSIX, so `~\x` names a file there.
+  if (filepath === '~' || filepath.startsWith('~/') || (IS_WINDOWS && filepath.startsWith('~\\'))) {
     const rest = filepath.slice(1).replace(/^[/\\]+/, '');
     return rest ? join(HOMEDIR, rest) : HOMEDIR;
   }
@@ -169,7 +195,8 @@ export function normalizePath(p: string): string {
   // The rest of the path retains its original casing.
   // IMPORTANT: callers must use isSamePath / isPathInsideDirectory for all
   // equality and containment checks — never raw string equality — because
-  // those helpers apply full case-folding before comparing.
+  // those helpers fold ASCII case only (see normalizeCaseForComparison); a full
+  // Unicode fold would reopen the U+212A sibling escape.
   if (IS_WINDOWS && resolved.length >= 2 && resolved.charCodeAt(1) === CHAR_COLON) {
     return resolved.charAt(0).toLowerCase() + resolved.slice(1);
   }
@@ -177,9 +204,14 @@ export function normalizePath(p: string): string {
   return resolved;
 }
 
-const IS_CASE_INSENSITIVE_FS = IS_WINDOWS || platform() === 'darwin';
+export const IS_CASE_INSENSITIVE_FS = IS_WINDOWS || platform() === 'darwin';
 
-function normalizeCaseForComparison(value: string): string {
+// ASCII only: JS folds U+212A/U+017F onto k/s, NTFS does not, so a full fold equates a sibling with the root.
+export function normalizeCaseForComparison(value: string): string {
+  return IS_CASE_INSENSITIVE_FS ? value.replace(/[A-Z]/gu, (c) => c.toLowerCase()) : value;
+}
+
+function foldNameCase(value: string): string {
   return IS_CASE_INSENSITIVE_FS ? value.toLowerCase() : value;
 }
 
@@ -200,7 +232,12 @@ export function isSamePath(left: string, right: string): boolean {
  * listing showed it (#101).
  */
 export function unicodeMatchKey(name: string): string {
-  return normalizeCaseForComparison(name.normalize('NFC').replace(/\p{Zs}/gu, ' '));
+  return foldNameCase(name.normalize('NFC').replace(/\p{Zs}/gu, ' '));
+}
+
+/** `unicodeMatchKey` without ASCII case folding, for case-sensitive directories. */
+export function unicodeMatchKeyExactCase(name: string): string {
+  return name.normalize('NFC').replace(/\p{Zs}/gu, ' ');
 }
 
 /**
@@ -227,29 +264,11 @@ export function mayHaveEquivalentSpelling(name: string): boolean {
 
 /** `name` with each non-ASCII code unit as a `\uXXXX` escape, which a JSON string argument accepts. */
 export function escapeNonAscii(name: string): string {
-  return name.replace(/[^\x20-\x7e]/gu, (char) =>
-    Array.from(
-      { length: char.length },
-      (_, index) => `\\u${char.charCodeAt(index).toString(16).padStart(4, '0')}`,
-    ).join(''),
+  // No `u` flag: each UTF-16 code unit, a surrogate included, gets its own escape.
+  return name.replace(
+    /[^\x20-\x7e]/g,
+    (unit) => `\\u${unit.charCodeAt(0).toString(16).padStart(4, '0')}`,
   );
-}
-
-/**
- * A write target that already exists is realpathed to its on-disk spelling,
- * so a rename that changes only case (`foo.txt` -> `Foo.txt` on a
- * case-insensitive filesystem) or only Unicode spelling (`cafe\u0301.txt` ->
- * `caf\u00e9.txt`) resolves to the source itself. Returns the resolved target
- * re-spelled with the requested basename when the two differ only that way;
- * otherwise the resolved target unchanged. Parent segments are not re-spelled.
- */
-export function respellSpellingOnlyTarget(requestedPath: string, resolvedTarget: string): string {
-  const requestedName = basename(requestedPath);
-  const resolvedName = basename(resolvedTarget);
-  if (requestedName === resolvedName) return resolvedTarget;
-  return unicodeMatchKey(requestedName) === unicodeMatchKey(resolvedName)
-    ? join(dirname(resolvedTarget), requestedName)
-    : resolvedTarget;
 }
 
 export function normalizeAllowedDirectory(dir: string): string {
@@ -269,7 +288,8 @@ export function normalizeAllowedDirectory(dir: string): string {
 
 // `\` separates path segments only on Windows. On POSIX it is a filename
 // character, so `/root\x` names a sibling of `/root`, not a child.
-const isPathSeparator = (code: number): boolean => code === 47 || (IS_WINDOWS && code === 92);
+export const isPathSeparator = (code: number): boolean =>
+  code === 47 || (IS_WINDOWS && code === 92);
 
 export function isPathInsideDirectory(
   normalizedDirectory: string,

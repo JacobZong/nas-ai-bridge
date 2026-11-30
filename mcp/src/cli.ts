@@ -6,8 +6,18 @@ import { parseArgs as utilParseArgs } from 'node:util';
 
 import packageJson from '../package.json' with { type: 'json' };
 import { printHelpAndExit, printVersionAndExit } from './cli-help.ts';
-import { cli, MODERN_PROTOCOL_REVISION } from './core/config.ts';
-import { formatUnknownErrorMessage } from './core/errors.ts';
+import {
+  cli,
+  getAllowCwd,
+  getAllowMissingRoots,
+  getConfineRoots,
+  getMaxTextFileSize,
+  getRootBoundary,
+  getToolTimeoutMs,
+  MODERN_PROTOCOL_REVISION,
+  parseTrueEnvFlag,
+} from './core/config.ts';
+import { formatUnknownErrorMessage, isNodeError } from './core/errors.ts';
 import {
   getReservedDeviceNameForPath,
   IS_WINDOWS,
@@ -17,13 +27,9 @@ import {
 } from './core/path-utils.ts';
 import { PathGuard } from './core/path.ts';
 import { describeSensitivePolicy } from './core/sensitive.ts';
-import {
-  getMaxInboundMessageBytes,
-  getMaxTextFileSize,
-  getToolTimeoutMs,
-  parseTrueEnvFlag,
-} from './core/util.ts';
+import { getMaxInboundMessageBytes } from './core/util.ts';
 import { registeredTools } from './tools/index.ts';
+import { formatHttpHost } from './transport/http-policy.ts';
 
 // ════════════════════════════════════════════════════════════
 // Path & Config Utilities — pure functions and error types
@@ -122,10 +128,38 @@ function expandEnvPlaceholder(arg: string): string[] {
   return value ? [value] : [];
 }
 
+const READ_ONLY_ROOTS_FLAG = '--read-only-roots';
+const UNFILLED_USER_CONFIG = /^\$\{user_config\.[^}]+\}$/;
+
+/**
+ * An MCPB host spreads a multi-select setting into separate arguments, so a
+ * repeatable flag would cover only the first and the rest would become writable
+ * roots. Everything after the flag leaves the argument list before parsing. A
+ * host passes an empty setting through as its literal placeholder.
+ */
+export function splitReadOnlyRoots(argv: readonly string[]): {
+  args: string[];
+  readOnlyRoots: string[];
+} {
+  const at = argv.indexOf(READ_ONLY_ROOTS_FLAG);
+  if (at === -1) return { args: [...argv], readOnlyRoots: [] };
+  return {
+    args: argv.slice(0, at),
+    readOnlyRoots: argv.slice(at + 1).filter((entry) => !UNFILLED_USER_CONFIG.test(entry)),
+  };
+}
+
+/** Under `node -e` or `-p` and their long forms, arguments start one place earlier. */
+function mainArgs(): string[] {
+  const isEval = process.execArgv.some((arg) => ['-e', '--eval', '-p', '--print'].includes(arg));
+  return process.argv.slice(isEval ? 1 : 2);
+}
+
 const CLI_PARSER_CONFIG = {
   options: {
     'allow-cwd': { type: 'boolean', default: false },
     'read-only': { type: 'boolean', default: false },
+    'read-only-root': { type: 'string', multiple: true },
     'print-config': { type: 'boolean', default: false },
     port: { type: 'string' },
     help: { type: 'boolean', short: 'h' },
@@ -141,6 +175,7 @@ const CLI_PARSER_CONFIG = {
     deny: { type: 'string', multiple: true },
     allow: { type: 'string', multiple: true },
     'allow-missing-roots': { type: 'boolean', default: false },
+    'confine-roots': { type: 'boolean', default: false },
   },
   strict: true,
   allowPositionals: true,
@@ -151,12 +186,21 @@ export async function parseArgs(): Promise<{
   allowCwd: boolean;
   port: number | undefined;
   readOnly: boolean;
+  readOnlyDirs: string[];
   printConfig: boolean;
   httpHost: string | undefined;
   apiKey: string | undefined;
 }> {
   try {
-    const parsed = utilParseArgs(CLI_PARSER_CONFIG);
+    const { args, readOnlyRoots } = splitReadOnlyRoots(mainArgs());
+    // An option here would silently become a folder and lose its own effect.
+    const misplaced = readOnlyRoots.find((entry) => entry.startsWith('-'));
+    if (misplaced !== undefined) {
+      throw new CliExitError(
+        `--read-only-roots must come last: "${misplaced}" looks like an option. Write a folder starting with - as ./${misplaced}`,
+      );
+    }
+    const parsed = utilParseArgs({ ...CLI_PARSER_CONFIG, args });
 
     if (parsed.values.help) {
       printHelpAndExit();
@@ -174,18 +218,21 @@ export async function parseArgs(): Promise<{
     const v = parsed.values;
     // `--http-host` and `--api-key` are returned to the caller and handed to
     // the server as config. Every other flag lands in the CLI-override store
-    // (core/config.ts) — the one owner of the flag-beats-env rule — which deep
-    // core readers (path, sensitive, observability, util) consult before
-    // falling back to the operator's environment. Nothing writes process.env.
+    // (core/config.ts), whose Setting reads answer flag, else variable, else
+    // default for every reader. Nothing writes process.env.
     const httpHost = v['http-host'] ?? process.env['FS_HTTP_HOST'];
-    const apiKey = v['api-key'] ?? process.env['FS_API_KEY'];
+    // '' reads as unset, like FS_PORT: a set-but-empty FS_API_KEY (compose templating) means no key.
+    const rawApiKey = v['api-key'] ?? process.env['FS_API_KEY'];
+    const apiKey = rawApiKey === '' ? undefined : rawApiKey;
     if (v['log-level'] !== undefined) cli.logLevel = v['log-level'];
     if (v['max-file-size'] !== undefined) cli.maxFileSize = v['max-file-size'];
     if (v['tool-timeout'] !== undefined) cli.toolTimeout = v['tool-timeout'];
     if (v['root-boundary'] !== undefined) cli.rootBoundary = v['root-boundary'];
     if (v['allow-sensitive']) cli.allowSensitive = true;
     if (v['walk-cwd']) cli.allowCwdWalk = true;
+    if (v['allow-cwd']) cli.allowCwd = true;
     if (v['allow-missing-roots']) cli.allowMissingRoots = true;
+    if (v['confine-roots']) cli.confineRoots = true;
     const patternList = (entries: readonly string[] | undefined): readonly string[] => [
       ...new Set((entries ?? []).map((entry) => entry.trim()).filter(Boolean)),
     ];
@@ -194,17 +241,49 @@ export async function parseArgs(): Promise<{
     const allowPatterns = patternList(v.allow);
     if (allowPatterns.length > 0) cli.allowPatterns = allowPatterns;
 
-    const allowCwd =
-      v['allow-cwd'] ||
-      v['walk-cwd'] ||
-      parseTrueEnvFlag(process.env['FS_ALLOW_CWD_WALK'], 'FS_ALLOW_CWD_WALK');
+    const allowCwd = getAllowCwd();
     const readOnly =
       v['read-only'] || parseTrueEnvFlag(process.env['FS_READ_ONLY'], 'FS_READ_ONLY');
     const printConfig = v['print-config'];
     const port = parsePortOption(v.port ?? process.env['FS_PORT']);
-    const allowMissingRoots =
-      v['allow-missing-roots'] ||
-      parseTrueEnvFlag(process.env['FS_ALLOW_MISSING_ROOTS'], 'FS_ALLOW_MISSING_ROOTS');
+    // Flags only: FS_API_KEY is often exported globally, and stdio must still start then.
+    if (port === undefined && (v['api-key'] !== undefined || v['http-host'] !== undefined)) {
+      throw new CliExitError(
+        'Error: --api-key and --http-host apply only to the HTTP transport. Add --port, or drop them for stdio.',
+      );
+    }
+    const allowMissingRoots = getAllowMissingRoots();
+
+    // A read-only dir need not be an allowed root — the guard unions these
+    // with FS_READ_ONLY_DIRS and matches by containment, so an out-of-root
+    // entry denies nothing new. The same shape rules as positional roots
+    // apply: a drive-relative or reserved-name value would silently name a
+    // different directory than the operator meant.
+    for (const raw of [...(v['read-only-root'] ?? []), ...readOnlyRoots]) {
+      validateCliPath(raw);
+      if (raw.trim() !== raw) {
+        throw new CliExitError(
+          `Read-only directory path has leading or trailing whitespace: ${raw}`,
+        );
+      }
+    }
+    // A missing folder only warns: a chosen one deleted later must not stop the
+    // server. One replaced by a file does stop it.
+    const listedReadOnly = await normalizeAndValidateDirs(readOnlyRoots, true);
+    for (const dir of listedReadOnly) {
+      await stat(dir).catch((error: unknown) => {
+        const missing = isNodeError(error) && ['ENOENT', 'ENOTDIR'].includes(error.code ?? '');
+        console.error(
+          missing
+            ? `[warning] Read-only folder not found: ${dir}. Check the spelling. It is protected if it appears.`
+            : `[warning] Read-only folder cannot be checked: ${dir}: ${formatUnknownErrorMessage(error)}`,
+        );
+      });
+    }
+    const readOnlyDirs = [
+      ...(await normalizeAndValidateDirs(v['read-only-root'] ?? [], allowMissingRoots)),
+      ...listedReadOnly,
+    ];
 
     const allowedDirs =
       positionals.length > 0 ? await normalizeAndValidateDirs(positionals, allowMissingRoots) : [];
@@ -214,6 +293,7 @@ export async function parseArgs(): Promise<{
       allowCwd,
       port,
       readOnly,
+      readOnlyDirs,
       printConfig,
       httpHost,
       apiKey,
@@ -237,6 +317,7 @@ export async function runPrintConfig(
   const pathGuard = new PathGuard({
     allowCwd: options.allowCwd,
     cliAllowedDirs: options.allowedDirs,
+    readOnlyDirs: options.readOnlyDirs,
   });
   await pathGuard.recomputeAllowedDirectories();
   const allowedRoots = pathGuard.getRoots();
@@ -248,9 +329,10 @@ export async function runPrintConfig(
   const config = {
     transport:
       options.port !== undefined
-        ? `http://${options.httpHost ?? '127.0.0.1'}:${String(options.port)}`
+        ? `http://${formatHttpHost(options.httpHost ?? '127.0.0.1')}:${String(options.port)}`
         : 'stdio',
     readOnly: options.readOnly,
+    readOnlyDirs: pathGuard.getReadOnlyDirs(),
     allowedRoots,
     tools,
     apiKey: options.apiKey ? '***' : null,
@@ -277,10 +359,9 @@ export async function runPrintConfig(
     // sources the guard and the matcher use (flag beats env).
     policy: {
       ...describeSensitivePolicy(),
-      rootBoundary: cli.rootBoundary ?? process.env['FS_ROOT_BOUNDARY'] ?? null,
-      allowMissingRoots:
-        cli.allowMissingRoots ??
-        parseTrueEnvFlag(process.env['FS_ALLOW_MISSING_ROOTS'], 'FS_ALLOW_MISSING_ROOTS'),
+      rootBoundary: getRootBoundary() ?? null,
+      allowMissingRoots: getAllowMissingRoots(),
+      confineRoots: getConfineRoots(),
     },
   };
 

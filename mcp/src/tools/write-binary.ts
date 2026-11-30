@@ -5,10 +5,10 @@ import { dirname } from 'node:path';
 
 import * as z from 'zod/v4';
 
+import { getMaxTextFileSize } from '../core/config.ts';
 import { ErrorCode, FsError } from '../core/errors.ts';
 import { detectMimeType } from '../core/mime.ts';
 import { RequiredPath } from '../core/schema.ts';
-import { getMaxTextFileSize } from '../core/util.ts';
 import { defineTool } from './define.ts';
 
 // Fork-only tool (home NAS, 2026-10-11): `create` writes text verbatim, so

@@ -1,6 +1,9 @@
 # Git worktrees
 .worktrees/
 
+# Local TDQS score report (npm run tdqs)
+tdqs-report.md
+
 # Dependencies
 node_modules/
 yarn.lock
@@ -26,6 +29,9 @@ tmp-workspace-cache-*/
 # MCP Registry auth tokens
 .mcpregistry_*
 
+# Local MCP client registration (machine-specific interpreter path)
+.mcp.json
+
 # MCP Publisher CLI
 mcp-publisher.exe
 mcp-publisher
@@ -39,11 +45,13 @@ logs/
 memory_db/
 graphify-out
 .tmp/
+.tdqs
 
 # Editor directories and files
 .github/*
 .agents/*
 .claude/
+CLAUDE.local.md
 !.github/workflows/
 !.github/ISSUE_TEMPLATE/
 !.github/pull_request_template.md

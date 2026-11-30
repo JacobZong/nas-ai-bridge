@@ -7,6 +7,8 @@ const RootsInputSchema = z.strictObject({});
 
 interface RootsOutput {
   roots: string[];
+  /** Configured read-only directories; writes, moves, and deletes under them are refused. */
+  readOnlyDirs: string[];
   hint?: string;
 }
 
@@ -14,8 +16,12 @@ export const LIST_ROOTS = defineTool<typeof RootsInputSchema, RootsOutput>({
   name: 'list_roots',
   title: 'Workspace Roots',
   description:
-    'List the directories this server can access, as absolute paths, including any the user granted during this session. ' +
-    'Other tools can ask the user to grant access to a path outside them.',
+    'List roots this server can access and its read-only directories. ' +
+    'Use for allowed paths or after ACCESS_DENIED. ' +
+    'Do not use it to browse; use `list`, `find_files`, or `stat` instead. ' +
+    'Accepted grants add roots; call again after one. ' +
+    'Outside paths prompt a grant only on elicitation clients, never for home, system paths, or anything outside FS_ROOT_BOUNDARY. ' +
+    'Returns absolute { roots, readOnlyDirs (writes, moves, deletes refused), hint? when roots is empty }.',
   input: RootsInputSchema,
   readOnlyHint: true,
   run: (_args, ctx) => {
@@ -32,6 +38,7 @@ export const LIST_ROOTS = defineTool<typeof RootsInputSchema, RootsOutput>({
     return Promise.resolve({
       structured: {
         roots: [...dirs],
+        readOnlyDirs: ctx.fs.pathGuard.getReadOnlyDirs(),
         ...(dirs.length === 0 ? { hint: NO_POSITIONAL_ROOTS_GUIDANCE } : {}),
       },
     });

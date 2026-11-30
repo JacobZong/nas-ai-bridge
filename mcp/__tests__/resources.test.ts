@@ -7,27 +7,34 @@ import {
 import type { ReadResourceResult, ServerContext } from '@modelcontextprotocol/server';
 
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import { mkdir, writeFile } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, sep } from 'node:path';
 import { after, before, describe, it } from 'node:test';
+import { setImmediate as nextTick, setTimeout as sleep } from 'node:timers/promises';
+import { pathToFileURL } from 'node:url';
 
 import { NO_POSITIONAL_ROOTS_GUIDANCE } from '../src/core/config.ts';
 import { ErrorCode } from '../src/core/errors.ts';
 import {
   buildFileResourceUri,
   encodeFileUriPath,
+  extractFileUrlPath,
   extractPath,
+  FILE_URL_TEMPLATE,
   FILESYSTEM_FILE_URI_TEMPLATE,
 } from '../src/core/file-uri.ts';
 import { GuardedFileSystem } from '../src/core/fs.ts';
-import { isSamePath } from '../src/core/path-utils.ts';
+import { IS_CASE_INSENSITIVE_FS, isSamePath } from '../src/core/path-utils.ts';
 import { PathGuard } from '../src/core/path.ts';
 import { ResourceStore } from '../src/core/store.ts';
+import { MIB } from '../src/core/util.ts';
 import { createWatcherRegistry } from '../src/core/watcher-registry.ts';
 import { buildSectionsRecord, INSTRUCTIONS_URI, renderSections } from '../src/instructions.ts';
 import { getResourceContracts, registerResources } from '../src/resources.ts';
-import { createServer } from '../src/server.ts';
+import { createRuntimeState, createServer, RESOURCES_CHANGED_DEBOUNCE_MS } from '../src/server.ts';
 import { MUTATING_TOOL_NAMES } from '../src/tools/index.ts';
 import {
   cleanupTestRoot,
@@ -36,6 +43,7 @@ import {
   fsErrorMatcher,
   makeGuard,
   waitFor,
+  withEnv,
   writeTestFile,
 } from './helpers.ts';
 
@@ -92,7 +100,7 @@ describe('MCP Resources', () => {
       assert.match(errorRecovery, /INVALID_INPUT:/);
       assert.match(
         errorRecovery,
-        /TIMEOUT: Narrow path or pattern, or lower maxDepth; maxResults only sizes a page\./,
+        /TIMEOUT: Narrow the path or pattern, or lower maxDepth\. maxResults only sets the page size\./,
       );
     });
 
@@ -179,6 +187,57 @@ describe('MCP Resources', () => {
       assert.strictEqual(instructionsContent.mimeType, 'text/markdown');
       assert.ok('text' in instructionsContent);
       assert.strictEqual(instructionsContent.text, rendered);
+    });
+
+    async function readInstructionsText(): Promise<string> {
+      const contracts = getResourceContracts({
+        resourceStore: new ResourceStore(),
+        pathGuard: await makeGuard([tmpdir()]),
+        readOnly: false,
+      });
+      const contract = contracts.find((c) => c.name === 'filesystem-mcp-instructions');
+      assert.ok(contract);
+      const content = firstResourceContent(
+        await contract.read(new URL(INSTRUCTIONS_URI), {}, dummyContext),
+      );
+      assert.ok('text' in content);
+      return content.text;
+    }
+
+    it('instructions name both TOO_LARGE limits', async () => {
+      const text = await readInstructionsText();
+      assert.match(text, /TOO_LARGE: Over the file size limit, use read/);
+      assert.match(
+        text,
+        /Over the stdio message limit, .*connect over HTTP\. Media and binary files need HTTP\./,
+      );
+    });
+
+    it('instructions state limits in MiB', async () => {
+      const text = await withEnv({ FS_MAX_FILE_SIZE: undefined }, readInstructionsText);
+      assert.match(text, /max file size 10 MiB/);
+      assert.match(
+        text,
+        /stdio responses up to 9\.8 MiB once JSON-encoded \(HTTP has no such limit\)/,
+      );
+    });
+
+    it('enforced_limits renders a fractional file size limit', async () => {
+      await withEnv({ FS_MAX_FILE_SIZE: String(1.5 * MIB) }, () => {
+        assert.match(
+          requiredSection(buildSectionsRecord(false), 'constraints'),
+          /max file size 1\.5 MiB/,
+        );
+      });
+    });
+
+    it('enforced_limits keeps one decimal on a file size limit of 10 MiB or more', async () => {
+      await withEnv({ FS_MAX_FILE_SIZE: String(10.5 * MIB) }, () => {
+        assert.match(
+          requiredSection(buildSectionsRecord(false), 'constraints'),
+          /max file size 10\.5 MiB/,
+        );
+      });
     });
   });
 
@@ -312,7 +371,7 @@ describe('MCP Resources', () => {
 
     it('maxReadResultBytes refuses an entry whose resources/read result encodes past it', () => {
       const text = '"'.repeat(1000);
-      const store = new ResourceStore(undefined, { maxReadResultBytes: 1500 });
+      const store = new ResourceStore(undefined, 1500);
       assert.throws(
         () => store.putText({ name: 'escaped', text }),
         fsErrorMatcher(ErrorCode.TOO_LARGE, /once JSON-encoded/),
@@ -359,7 +418,7 @@ describe('MCP Resources', () => {
       });
       const file = contracts.find((contract) => contract.name === 'filesystem-mcp-file');
       assert.ok(file);
-      const rawRead = t.mock.method(GuardedFileSystem.prototype, 'readRaw');
+      const rawRead = t.mock.method(GuardedFileSystem.prototype, 'read');
 
       await assert.rejects(
         async () => file.read(new URL(buildFileResourceUri(filePath)), {}, context),
@@ -381,7 +440,7 @@ describe('MCP Resources', () => {
       });
       const file = contracts.find((contract) => contract.name === 'filesystem-mcp-file');
       assert.ok(file);
-      const rawRead = t.mock.method(GuardedFileSystem.prototype, 'readRaw');
+      const rawRead = t.mock.method(GuardedFileSystem.prototype, 'read');
 
       const result = await file.read(new URL(buildFileResourceUri(filePath)), {}, context);
 
@@ -389,7 +448,81 @@ describe('MCP Resources', () => {
       assert.ok('text' in content);
       assert.strictEqual(content.text, 'resource body');
       assert.strictEqual(rawRead.mock.callCount(), 1);
-      assert.strictEqual(rawRead.mock.calls[0]?.arguments[1]?.signal, controller.signal);
+      const options = rawRead.mock.calls[0]?.arguments[1];
+      assert.strictEqual(options?.signal, controller.signal);
+      assert.strictEqual(options?.binary, 'raw');
+    });
+
+    it('a stdio resource read checks the Message limit in one read, without a pre-stat', async (t) => {
+      const filePath = await writeTestFile(tmpDir, 'stdio-once.txt', 'once');
+      const contracts = getResourceContracts({
+        resourceStore: store,
+        pathGuard,
+        readOnly: false,
+        transport: 'stdio',
+      });
+      t.after(() => {
+        for (const contract of contracts) contract.destroy?.();
+      });
+      const file = contracts.find((contract) => contract.name === 'filesystem-mcp-file');
+      assert.ok(file);
+      const stat = t.mock.method(GuardedFileSystem.prototype, 'stat');
+      const read = t.mock.method(GuardedFileSystem.prototype, 'read');
+
+      const result = await file.read(new URL(buildFileResourceUri(filePath)), {}, dummyContext);
+
+      assert.ok('text' in firstResourceContent(result));
+      assert.strictEqual(stat.mock.callCount(), 0);
+      assert.strictEqual(read.mock.callCount(), 1);
+      assert.strictEqual(typeof read.mock.calls[0]?.arguments[1]?.beforeBody, 'function');
+    });
+
+    it('a stdio resource read refuses a binary file over the Message limit before its body', async (t) => {
+      // 8 MiB is under the file size limit, but its base64 is over stdio's limit.
+      const filePath = join(tmpDir, 'stdio-big.bin');
+      await writeFile(filePath, Buffer.alloc(8 * MIB, 1));
+      const contracts = getResourceContracts({
+        resourceStore: store,
+        pathGuard,
+        readOnly: false,
+        transport: 'stdio',
+      });
+      t.after(() => {
+        for (const contract of contracts) contract.destroy?.();
+      });
+      const file = contracts.find((contract) => contract.name === 'filesystem-mcp-file');
+      assert.ok(file);
+      const bodies = t.mock.method(fs.promises, 'readFile');
+      syncBuiltinESMExports();
+      t.after(() => {
+        bodies.mock.restore();
+        syncBuiltinESMExports();
+      });
+
+      await assert.rejects(
+        async () => file.read(new URL(buildFileResourceUri(filePath)), {}, dummyContext),
+        /at least \d+ bytes as JSON/,
+      );
+      assert.strictEqual(bodies.mock.callCount(), 0);
+    });
+
+    it('serves a UTF-16 text file as a base64 blob, not lossy text', async () => {
+      const bytes = Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from('hi\n', 'utf16le')]);
+      const filePath = join(tmpDir, 'utf16-resource.txt');
+      await writeFile(filePath, bytes);
+      const contracts = getResourceContracts({ resourceStore: store, pathGuard, readOnly: false });
+      const file = contracts.find((contract) => contract.name === 'filesystem-mcp-file');
+      assert.ok(file);
+      try {
+        const content = firstResourceContent(
+          await file.read(new URL(buildFileResourceUri(filePath)), {}, dummyContext),
+        );
+        assert.strictEqual(content.mimeType, 'application/octet-stream');
+        assert.ok('blob' in content);
+        assert.strictEqual(content.blob, bytes.toString('base64'));
+      } finally {
+        for (const contract of contracts) contract.destroy?.();
+      }
     });
 
     it('TC-FUNC-061: Read workspace text file via resource contract', async () => {
@@ -518,6 +651,118 @@ describe('MCP Resources', () => {
       registry.destroy();
     });
 
+    it(
+      'WatcherRegistry - on Linux a directory watch reports direct children only',
+      { skip: process.platform !== 'linux' },
+      async () => {
+        const registry = createWatcherRegistry();
+        try {
+          const dir = join(tmpDir, 'shallow-watch');
+          await mkdir(join(dir, 'sub'), { recursive: true });
+          const notifications: string[] = [];
+          const result = await registry.acquire(pathGuard, buildFileResourceUri(dir), (uri) => {
+            notifications.push(uri);
+          });
+          assert.strictEqual(result.ok, true);
+
+          // A change two levels down is not reported.
+          await writeFile(join(dir, 'sub', 'deep.txt'), 'deep');
+          await new Promise((resolve) => setTimeout(resolve, 300));
+          assert.strictEqual(notifications.length, 0, 'no notification for a nested change');
+
+          // A direct child is.
+          await writeFile(join(dir, 'child.txt'), 'child');
+          await waitFor(() => notifications.length > 0, 1000);
+          assert.strictEqual(
+            notifications.length > 0,
+            true,
+            'direct-child change produces notification',
+          );
+        } finally {
+          registry.destroy();
+        }
+      },
+    );
+
+    it('WatcherRegistry - a failed attach leaves other leases alone', async (t) => {
+      const registry = createWatcherRegistry();
+      const testFile = await writeTestFile(tmpDir, 'attach_fail_test.txt', 'initial');
+      const testUri = buildFileResourceUri(testFile);
+
+      const made: fs.FSWatcher[] = [];
+      const originalWatch = fs.watch;
+      t.mock.method(fs, 'watch', (...args: Parameters<typeof originalWatch>) => {
+        const watcher = originalWatch(...args);
+        made.push(watcher);
+        return watcher;
+      });
+      syncBuiltinESMExports();
+
+      try {
+        const a = await registry.acquire(pathGuard, testUri, () => {});
+        const b = await registry.acquire(pathGuard, testUri, () => {});
+        assert.strictEqual(a.ok, true);
+        assert.strictEqual(b.ok, true);
+        assert.strictEqual(made.length, 1);
+        assert.ok(made[0]);
+
+        made[0].emit('error', new Error('boom'));
+        assert.strictEqual(registry.hasWatcher(testUri), false);
+
+        t.mock.method(fs, 'watch', () => {
+          throw new Error('ENOSPC');
+        });
+        syncBuiltinESMExports();
+
+        const c = await registry.acquire(pathGuard, testUri, () => {});
+        assert.deepStrictEqual(c, { ok: false, reason: 'attach-failed' });
+
+        t.mock.restoreAll();
+        syncBuiltinESMExports();
+
+        registry.release(testUri);
+
+        const d = await registry.acquire(pathGuard, testUri, () => {});
+        assert.strictEqual(d.ok, true);
+        assert.strictEqual(registry.hasWatcher(testUri), true);
+
+        registry.release(testUri);
+
+        assert.strictEqual(registry.hasWatcher(testUri), true);
+      } finally {
+        t.mock.restoreAll();
+        syncBuiltinESMExports();
+        registry.destroy();
+      }
+    });
+
+    it(
+      'TC-FUNC-063B: WatcherRegistry - notifies even when event filename casing differs from uri basename',
+      { skip: !IS_CASE_INSENSITIVE_FS },
+      async () => {
+        const registry = createWatcherRegistry();
+        const testFile = await writeTestFile(tmpDir, 'UPPER_CASE.TXT', 'initial');
+        // Create URI with lowercase spelling
+        const lowerFile = join(tmpDir, 'upper_case.txt');
+        const testUri = buildFileResourceUri(lowerFile);
+
+        const notifications: string[] = [];
+        const result = await registry.acquire(pathGuard, testUri, (uri) => {
+          notifications.push(uri);
+        });
+        assert.strictEqual(result.ok, true);
+
+        // Trigger modification
+        await writeFile(testFile, 'updated content');
+
+        await waitFor(() => notifications.length > 0, 1000);
+        assert.ok(notifications.length >= 1, 'Watcher should notify on case difference');
+        assert.strictEqual(notifications[0], testUri);
+
+        registry.destroy();
+      },
+    );
+
     it('TC-FUNC-064: WatcherRegistry - release tears down the watcher and leaves no stale state', async () => {
       const registry = createWatcherRegistry();
       const testFile = await writeTestFile(tmpDir, 'remove_test.txt', 'content');
@@ -633,9 +878,50 @@ describe('MCP Resources', () => {
       openGate();
       assert.deepStrictEqual(await inFlight, { ok: false, reason: 'stale' });
 
-      // And a fresh acquire clears the marker and succeeds again.
+      // A listen acquire straight after the stale abort is unaffected.
+      const listen = await registry.acquire(pathGuard, uri, () => {});
+      assert.strictEqual(listen.ok, true);
+      registry.release(uri);
+
+      // A fresh acquire is unaffected.
       const resumed = await registry.acquire(pathGuard, uri, () => {}, { markSubscribe: true });
       assert.strictEqual(resumed.ok, true);
+      registry.release(uri);
+
+      registry.destroy();
+    });
+
+    it('TC-FUNC-067b: release during in-flight subscribe does not block later markSubscribe=false or newer subscribe attaches', async () => {
+      const registry = createWatcherRegistry();
+      const file = await writeTestFile(tmpDir, 'resub-modern.txt', 'content');
+      const uri = buildFileResourceUri(file);
+
+      let releaseFirstGate: () => void = () => {};
+      const firstGate = new Promise<void>((resolve) => {
+        releaseFirstGate = resolve;
+      });
+      const gatedGuard = {
+        validateExistingPath: async (filePath: string) => {
+          await firstGate;
+          return pathGuard.validateExistingPath(filePath);
+        },
+      } as unknown as PathGuard;
+
+      const abortedSub = registry.acquire(gatedGuard, uri, () => {}, { markSubscribe: true });
+      registry.release(uri);
+
+      // A newer subscribe starting immediately after release must survive even
+      // while the released attach is still pending, failing only the aborted one.
+      const newerSub = await registry.acquire(pathGuard, uri, () => {}, { markSubscribe: true });
+      assert.strictEqual(newerSub.ok, true);
+      registry.release(uri);
+
+      releaseFirstGate();
+      assert.deepStrictEqual(await abortedSub, { ok: false, reason: 'stale' });
+
+      // Modern `subscriptions/listen` calls acquire with markSubscribe=false.
+      const modernListen = await registry.acquire(pathGuard, uri, () => {});
+      assert.strictEqual(modernListen.ok, true);
       registry.release(uri);
 
       registry.destroy();
@@ -746,6 +1032,54 @@ describe('MCP Resources', () => {
       assert.strictEqual(fileContent.text, 'client resource read');
     });
 
+    it('reads a file by its file:// URL', async () => {
+      const file = await writeTestFile(clientTmpDir, 'fileurl.txt', 'hello');
+      const uri = pathToFileURL(file).href;
+      const { contents } = await harness.client.readResource({ uri });
+      assert.equal(contents[0]?.uri, uri);
+      assert.equal((contents[0] as { text: string }).text, 'hello');
+    });
+
+    it('refuses a file URL outside the roots like any other read', async () => {
+      const uri = pathToFileURL(join(tmpdir(), 'outside-x.txt')).href;
+      await assert.rejects(harness.client.readResource({ uri }));
+    });
+
+    it('refuses a file URL with a host or bad encoding as InvalidParams', async () => {
+      for (const uri of [
+        'file://server/share/a.txt',
+        'file:///a%ZZ',
+        'file:////server/share/a.txt',
+        'file:///%5C%5Cserver%5Cshare',
+      ]) {
+        await assert.rejects(
+          harness.client.readResource({ uri }),
+          (err) => (err as { code?: number }).code === -32602,
+        );
+      }
+    });
+
+    it('refuses a file URL under a declared root once it is revoked', async () => {
+      const declared = await createTestRoot();
+      try {
+        const file = await writeTestFile(declared, 'declared.txt', 'declared');
+        const uri = pathToFileURL(file).href;
+        const { pathGuard } = harness.serverCtx;
+        await pathGuard.replaceWorkspaceRoots([declared]);
+        const { contents } = await harness.client.readResource({ uri });
+        assert.equal((contents[0] as { text: string }).text, 'declared');
+        await pathGuard.replaceWorkspaceRoots([]);
+        await assert.rejects(harness.client.readResource({ uri }));
+      } finally {
+        await harness.serverCtx.pathGuard.replaceWorkspaceRoots([]);
+        await cleanupTestRoot(declared);
+      }
+    });
+
+    it('extractFileUrlPath ignores the canonical scheme', () => {
+      assert.equal(extractFileUrlPath('filesystem-mcp://file/a.txt'), undefined);
+    });
+
     it('client.readResource() on a missing workspace file rejects as resource-not-found', async () => {
       const uri = buildFileResourceUri(join(clientTmpDir, 'does-not-exist.txt'));
       await assert.rejects(harness.client.readResource({ uri }), (err: unknown) => {
@@ -836,6 +1170,8 @@ describe('MCP Resources', () => {
     });
 
     it('two same-tick resources/list_changed sends coalesce into one client notification', async () => {
+      // Let a debounced store notification from earlier tests flush first.
+      await sleep(RESOURCES_CHANGED_DEBOUNCE_MS + 50);
       const seen: unknown[] = [];
       harness.client.setNotificationHandler('notifications/resources/list_changed', (n) => {
         seen.push(n);
@@ -939,6 +1275,26 @@ describe('filesystem resource path completion', () => {
     }
   });
 
+  it('completes file:// alias paths as URL paths that read back', async () => {
+    await writeTestFile(root, 'alias.txt', 'x');
+    const harness = await createTestClientPair([root]);
+    try {
+      const result = await harness.client.complete({
+        ref: { type: 'ref/resource', uri: FILE_URL_TEMPLATE },
+        argument: {
+          name: 'path',
+          value: pathToFileURL(`${root}${sep}`).href.slice('file://'.length),
+        },
+      });
+      assert.ok(result.completion.values.length > 0);
+      const file = result.completion.values.find((v) => !v.endsWith('/'));
+      assert.ok(file?.startsWith('/'));
+      await harness.client.readResource({ uri: `file://${file}` }); // resolves, no throw
+    } finally {
+      await harness.close();
+    }
+  });
+
   it('does not list inside a directory whose own name is sensitive', async () => {
     const vault = join(root, 'vault.key');
     await mkdir(vault);
@@ -969,5 +1325,26 @@ describe('filesystem resource path completion', () => {
     } finally {
       await harness.close();
     }
+  });
+});
+
+describe('result-store list_changed coalescing', () => {
+  it('a burst of result-store changes across ticks sends one list_changed', async () => {
+    let count = 0;
+    const state = createRuntimeState(
+      {},
+      {
+        onResourcesChanged: () => {
+          count++;
+        },
+      },
+    );
+    for (let i = 0; i < 3; i++) {
+      state.resourceStore.putText({ name: `r${i}`, text: 'x' });
+      await nextTick();
+    }
+    await sleep(RESOURCES_CHANGED_DEBOUNCE_MS + 50);
+    assert.equal(count, 1);
+    state.dispose();
   });
 });

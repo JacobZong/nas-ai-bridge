@@ -1,19 +1,31 @@
 import assert from 'node:assert/strict';
-import { tmpdir } from 'node:os';
-import { basename, join, parse, sep } from 'node:path';
+import { homedir } from 'node:os';
+import { delimiter, join, parse, sep } from 'node:path';
 import { describe, it } from 'node:test';
 
 import {
   escapeNonAscii,
+  expandHome,
+  getReservedDeviceNameForPath,
+  hasTrailingDotOrSpace,
+  IS_CASE_INSENSITIVE_FS,
+  isAlpha,
+  isEquivalentPath,
   isPathInsideDirectory,
   isPathWithinDirectories,
   isSamePath,
+  isSlash,
+  isUncOrDevicePath,
   isUnresolvableDrivePath,
   isWindowsDrivePath,
   mayHaveEquivalentSpelling,
+  normalizeAllowedDirectory,
   normalizePath,
-  respellSpellingOnlyTarget,
+  resolveEntryType,
+  splitDirList,
+  trimTrailingDotsAndSpaces,
   unicodeMatchKey,
+  warnInvalidSetting,
 } from '../src/core/path-utils.ts';
 import { normalizeAllowedDirectories } from '../src/core/path.ts';
 
@@ -99,37 +111,11 @@ describe('PathGuard containment helpers', () => {
     assert.ok(result.some((d) => isSamePath(d, normalizePath('/foo'))));
   });
 
-  it('TC-PH-009: respellSpellingOnlyTarget re-spells a case-only match on a case-insensitive filesystem', (t) => {
-    if (process.platform !== 'win32' && process.platform !== 'darwin') {
-      t.skip('case-only re-spelling only applies on a case-insensitive filesystem');
-      return;
-    }
-    const resolvedTarget = join(tmpdir(), 'foo.txt');
-    const result = respellSpellingOnlyTarget('x/Foo.txt', resolvedTarget);
-    assert.strictEqual(basename(result), 'Foo.txt');
-  });
-
-  it('TC-PH-010: respellSpellingOnlyTarget leaves an unrelated basename unchanged', () => {
-    assert.strictEqual(respellSpellingOnlyTarget('x/bar.txt', '/a/foo.txt'), '/a/foo.txt');
-  });
-
-  it('TC-PH-011: respellSpellingOnlyTarget leaves an identical basename unchanged', () => {
-    assert.strictEqual(respellSpellingOnlyTarget('x/foo.txt', '/a/foo.txt'), '/a/foo.txt');
-  });
-
   it('TC-PH-013: unicodeMatchKey folds NFC/NFD and every space separator, not tabs', () => {
     assert.strictEqual(unicodeMatchKey('cafe\u0301'), unicodeMatchKey('caf\u00e9'));
     assert.strictEqual(unicodeMatchKey('shot\u202fPM'), unicodeMatchKey('shot PM'));
     assert.strictEqual(unicodeMatchKey('a\u00a0b'), unicodeMatchKey('a b'));
     assert.notStrictEqual(unicodeMatchKey('a\tb'), unicodeMatchKey('a b'));
-  });
-
-  it('TC-PH-014: respellSpellingOnlyTarget re-spells a Unicode-only match', () => {
-    const resolvedTarget = join(tmpdir(), 'cafe\u0301.txt');
-    assert.strictEqual(
-      respellSpellingOnlyTarget('x/caf\u00e9.txt', resolvedTarget),
-      join(tmpdir(), 'caf\u00e9.txt'),
-    );
   });
 
   it('TC-PH-015: mayHaveEquivalentSpelling is false only for printable ASCII without a space', () => {
@@ -141,5 +127,209 @@ describe('PathGuard containment helpers', () => {
   it('TC-PH-016: escapeNonAscii writes each non-ASCII UTF-16 unit as a JSON escape', () => {
     assert.strictEqual(escapeNonAscii('a\u00a0b'), 'a\\u00a0b');
     assert.strictEqual(escapeNonAscii('x\u{1f600}'), 'x\\ud83d\\ude00');
+  });
+
+  it('TC-PH-020: a Kelvin sign is not the letter k for containment', (t) => {
+    if (!IS_CASE_INSENSITIVE_FS) {
+      t.skip('case folding applies on a case-insensitive filesystem');
+      return;
+    }
+    const root = normalizePath('C:/x/kroot');
+    assert.strictEqual(
+      isPathInsideDirectory(root, normalizePath('C:/x/\u212Aroot/secret.txt')),
+      false,
+    );
+    assert.strictEqual(isSamePath('C:/x/\u212Aroot', 'C:/x/kroot'), false);
+    assert.strictEqual(isPathInsideDirectory(root, normalizePath('C:/x/\u017Froot/s')), false); // long s
+    assert.strictEqual(isPathInsideDirectory(root, normalizePath('C:/X/KROOT/a.txt')), true); // ASCII still folds
+  });
+
+  it('identifies CONIN$, CONOUT$, COM0, and LPT0 as reserved device names', () => {
+    assert.strictEqual(getReservedDeviceNameForPath('C:/workspace/CONIN$'), 'CONIN$');
+    assert.strictEqual(getReservedDeviceNameForPath('C:/workspace/conin$.txt'), 'CONIN$');
+    assert.strictEqual(getReservedDeviceNameForPath('CONOUT$'), 'CONOUT$');
+    assert.strictEqual(getReservedDeviceNameForPath('COM0'), 'COM0');
+    assert.strictEqual(getReservedDeviceNameForPath('LPT0'), 'LPT0');
+    assert.strictEqual(getReservedDeviceNameForPath('C:/workspace/valid_file.txt'), undefined);
+  });
+
+  it('names a device spelled with a superscript digit or a space before the extension', () => {
+    assert.strictEqual(getReservedDeviceNameForPath('C:/r/NUL .txt'), 'NUL');
+    assert.strictEqual(getReservedDeviceNameForPath('C:/r/com\u00b9'), 'COM\u00b9');
+    assert.strictEqual(getReservedDeviceNameForPath('C:/r/LPT\u00b2.log'), 'LPT\u00b2');
+    assert.strictEqual(getReservedDeviceNameForPath('C:/r/COM\u00b3:s'), 'COM\u00b3');
+    assert.strictEqual(getReservedDeviceNameForPath('C:/r/NULL.txt'), undefined);
+    assert.strictEqual(getReservedDeviceNameForPath('C:/r/COM\u2074'), undefined);
+  });
+
+  it('sees a component that ends in a dot or a space', () => {
+    assert.strictEqual(hasTrailingDotOrSpace('C:\\r\\file.txt.'), true);
+    assert.strictEqual(hasTrailingDotOrSpace('C:\\r\\file.txt '), true);
+    assert.strictEqual(hasTrailingDotOrSpace('C:/r/dir./a.txt'), true);
+    assert.strictEqual(hasTrailingDotOrSpace('src/a.txt...'), true);
+    assert.strictEqual(hasTrailingDotOrSpace('C:\\r\\file.txt'), false);
+    assert.strictEqual(hasTrailingDotOrSpace('src/./a.txt'), false);
+    assert.strictEqual(hasTrailingDotOrSpace('../a.txt'), false);
+    assert.strictEqual(hasTrailingDotOrSpace('\\\\server.\\share\\a.txt'), false);
+    assert.strictEqual(hasTrailingDotOrSpace('\\\\?\\C:\\r\\a.txt'), false);
+  });
+
+  it('resolveEntryType classifies dirent-like objects', () => {
+    assert.strictEqual(
+      resolveEntryType({
+        isDirectory: () => true,
+        isFile: () => false,
+        isSymbolicLink: () => false,
+      }),
+      'directory',
+    );
+    assert.strictEqual(
+      resolveEntryType({
+        isDirectory: () => false,
+        isFile: () => true,
+        isSymbolicLink: () => false,
+      }),
+      'file',
+    );
+    assert.strictEqual(
+      resolveEntryType({
+        isDirectory: () => false,
+        isFile: () => false,
+        isSymbolicLink: () => true,
+      }),
+      'symlink',
+    );
+    assert.strictEqual(
+      resolveEntryType({
+        isDirectory: () => false,
+        isFile: () => false,
+        isSymbolicLink: () => false,
+      }),
+      'other',
+    );
+  });
+
+  it('warnInvalidSetting prints once per setting:value pair', () => {
+    const originalError = console.error;
+    const calls: string[] = [];
+    console.error = (...args: unknown[]) => {
+      calls.push(args.map(String).join(' '));
+    };
+    try {
+      warnInvalidSetting('testSettingA', 'invalid1', 'valid1', 'defaultVal');
+      assert.strictEqual(calls.length, 1);
+      assert.match(calls[0] ?? '', /Invalid testSettingA value: invalid1/);
+      assert.match(calls[0] ?? '', /Using default: defaultVal/);
+
+      // Second call with same name:value is suppressed
+      warnInvalidSetting('testSettingA', 'invalid1', 'valid1', 'defaultVal');
+      assert.strictEqual(calls.length, 1);
+
+      // Call with different value warns
+      warnInvalidSetting('testSettingA', 'invalid2', 'valid1', 'defaultVal');
+      assert.strictEqual(calls.length, 2);
+    } finally {
+      console.error = originalError;
+    }
+  });
+
+  it('splitDirList splits delimiter-separated paths, trims, and discards empty segments', () => {
+    assert.deepStrictEqual(splitDirList(undefined), []);
+    assert.deepStrictEqual(splitDirList(''), []);
+    assert.deepStrictEqual(splitDirList('   '), []);
+    assert.deepStrictEqual(splitDirList(`  foo  ${delimiter}${delimiter} bar ${delimiter} `), [
+      'foo',
+      'bar',
+    ]);
+  });
+
+  it('isSlash identifies forward slash and backslash char codes', () => {
+    assert.strictEqual(isSlash(47), true); // '/'
+    assert.strictEqual(isSlash(92), true); // '\\'
+    assert.strictEqual(isSlash(65), false); // 'A'
+    assert.strictEqual(isSlash(0), false);
+  });
+
+  it('isAlpha tests boundary ascii upper and lower case letters', () => {
+    assert.strictEqual(isAlpha(64), false); // '@'
+    assert.strictEqual(isAlpha(65), true); // 'A'
+    assert.strictEqual(isAlpha(90), true); // 'Z'
+    assert.strictEqual(isAlpha(91), false); // '['
+    assert.strictEqual(isAlpha(96), false); // '`'
+    assert.strictEqual(isAlpha(97), true); // 'a'
+    assert.strictEqual(isAlpha(122), true); // 'z'
+    assert.strictEqual(isAlpha(123), false); // '{'
+    assert.strictEqual(isAlpha(48), false); // '0'
+  });
+
+  it('trimTrailingDotsAndSpaces trims multiple trailing dots and spaces', () => {
+    assert.strictEqual(trimTrailingDotsAndSpaces('foo..'), 'foo');
+    assert.strictEqual(trimTrailingDotsAndSpaces('foo  '), 'foo');
+    assert.strictEqual(trimTrailingDotsAndSpaces('foo. . .'), 'foo');
+    assert.strictEqual(trimTrailingDotsAndSpaces('foo'), 'foo');
+  });
+
+  it('isWindowsDrivePath requires drive letter at the root start', () => {
+    assert.strictEqual(isWindowsDrivePath('\\\\?\\C:\\foo'), false);
+    assert.strictEqual(isWindowsDrivePath('C:\\foo'), true);
+  });
+
+  it('isUncOrDevicePath matches UNC device prefix on Windows only', () => {
+    const onWindows = process.platform === 'win32';
+    assert.strictEqual(isUncOrDevicePath('\\\\server\\share'), onWindows);
+    assert.strictEqual(isUncOrDevicePath('C:\\foo'), false);
+    assert.strictEqual(isUncOrDevicePath('server\\\\'), false);
+  });
+
+  it('expandHome expands tilde paths and strips leading slashes after tilde', () => {
+    const home = homedir();
+    assert.strictEqual(expandHome('~'), home);
+    assert.strictEqual(expandHome('~/'), home);
+    assert.strictEqual(expandHome('~//'), home);
+    assert.strictEqual(expandHome('~/foo'), join(home, 'foo'));
+    assert.strictEqual(expandHome('~//foo'), join(home, 'foo'));
+    assert.strictEqual(expandHome('relative/path'), 'relative/path');
+    if (process.platform === 'win32') {
+      assert.strictEqual(expandHome('~\\'), home);
+      assert.strictEqual(expandHome('~\\\\'), home);
+      assert.strictEqual(expandHome('~\\foo'), join(home, 'foo'));
+      assert.strictEqual(expandHome('~\\\\foo'), join(home, 'foo'));
+    } else {
+      // A backslash is a filename character on POSIX: these name files.
+      assert.strictEqual(expandHome('~\\'), '~\\');
+      assert.strictEqual(expandHome('~\\foo'), '~\\foo');
+      assert.strictEqual(expandHome('~\\\\foo'), '~\\\\foo');
+    }
+  });
+
+  it('normalizePath lowercases drive letter on Windows', (t) => {
+    if (process.platform !== 'win32') {
+      t.skip('Windows drive lowercasing only runs on win32');
+      return;
+    }
+    const res = normalizePath('C:\\TestDir');
+    assert.strictEqual(res.charAt(0), 'c');
+    assert.strictEqual(res.slice(1, 3), ':\\');
+  });
+
+  it('unicodeMatchKey folds ASCII case on case-insensitive filesystems', () => {
+    if (IS_CASE_INSENSITIVE_FS) {
+      assert.strictEqual(unicodeMatchKey('ABC'), 'abc');
+      assert.strictEqual(unicodeMatchKey('FoO'), 'foo');
+    } else {
+      assert.strictEqual(unicodeMatchKey('ABC'), 'ABC');
+    }
+  });
+
+  it('isEquivalentPath returns false for completely different paths', () => {
+    assert.strictEqual(isEquivalentPath('/alpha/one', '/beta/two'), false);
+    assert.strictEqual(isEquivalentPath('/foo/bar', '/foo/baz'), false);
+  });
+
+  it('normalizeAllowedDirectory trims whitespace and returns empty string for empty input', () => {
+    assert.strictEqual(normalizeAllowedDirectory(''), '');
+    assert.strictEqual(normalizeAllowedDirectory('   '), '');
+    const expected = normalizePath('/some/dir');
+    assert.strictEqual(normalizeAllowedDirectory('  /some/dir  '), expected);
   });
 });

@@ -1,4 +1,5 @@
-import type { McpSubscription } from '@modelcontextprotocol/client';
+import { Client, type McpSubscription } from '@modelcontextprotocol/client';
+import { getDefaultEnvironment, StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 import type { JSONRPCMessage } from '@modelcontextprotocol/server';
 import { ProtocolErrorCode } from '@modelcontextprotocol/server';
 
@@ -8,10 +9,12 @@ import { readFile, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { setTimeout } from 'node:timers/promises';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { isNodeError } from '../src/core/errors.ts';
 import { buildFileResourceUri } from '../src/core/file-uri.ts';
-import { MAX_STDIO_REQUEST_ID_BYTES, MIB } from '../src/core/util.ts';
+import { MAX_STDIO_REQUEST_ID_BYTES } from '../src/core/outbound.ts';
+import { MIB } from '../src/core/util.ts';
 import { MUTATING_TOOL_NAMES } from '../src/tools/index.ts';
 import {
   ALL_REGISTERED_TOOL_NAMES,
@@ -103,9 +106,8 @@ describe('Stdio Transport (real subprocess)', () => {
     const uri = buildFileResourceUri(filePath);
 
     subscriptions.push(await harness.client.listen({ resourceSubscriptions: [uri] }));
-    await writeFile(filePath, 'changed');
 
-    await waitForResourceUpdate(harness.client, uri);
+    await waitForResourceUpdate(harness.client, uri, () => writeFile(filePath, 'changed'));
   });
 
   it('STDIO-004: re-listening on one URI registers one watcher callback, not one per listen', async () => {
@@ -120,10 +122,14 @@ describe('Stdio Transport (real subprocess)', () => {
     const filePath = await writeTestFile(tmpDir, 'relisten.txt', 'initial');
     const uri = buildFileResourceUri(filePath);
     const streams = 2;
-    let count = 0;
+    // Updates per listen stream, keyed by the SDK's subscription id.
+    const counts = new Map<unknown, number>();
 
     harness.client.setNotificationHandler('notifications/resources/updated', (n) => {
-      if ((n.params as { uri: string }).uri === uri) count += 1;
+      const params = n.params as { uri: string; _meta?: Record<string, unknown> };
+      if (params.uri !== uri) return;
+      const stream = params._meta?.['io.modelcontextprotocol/subscriptionId'];
+      counts.set(stream, (counts.get(stream) ?? 0) + 1);
     });
 
     for (let i = 0; i < streams; i += 1) {
@@ -131,16 +137,24 @@ describe('Stdio Transport (real subprocess)', () => {
     }
 
     await writeFile(filePath, 'changed');
-    await waitFor(() => count >= streams, 5000);
+    await waitFor(() => counts.size >= streams, 5000);
     // Settle past the registry's 50ms debounce so a stacked second callback
     // would have landed by now.
-    await waitFor(() => count > streams, 500);
+    await setTimeout(200);
 
-    assert.strictEqual(
-      count,
-      streams,
-      'one change must yield one update per listen stream; more means a stacked notify callback',
-    );
+    assert.strictEqual(counts.size, streams, 'one update stream per listen');
+    // macOS FSEvents can split one write into two rounds, and a stall in this
+    // process lets the server's pipe hand both over at once, so no count or
+    // gap tells a split from a stacked callback there. The sink is the same
+    // code on every OS; the other legs pin it.
+    if (process.platform === 'darwin') return;
+    for (const [stream, count] of counts) {
+      assert.strictEqual(
+        count,
+        1,
+        `listen stream ${String(stream)}: two updates for one write means a stacked notify callback`,
+      );
+    }
   });
 
   it('STDIO-005: rejects a missing filesystem resource before acknowledging the listen', async () => {
@@ -176,6 +190,40 @@ describe('Stdio Transport (real subprocess)', () => {
       (second._meta as { entries?: { name: string }[] }).entries?.map((entry) => entry.name),
       ['bravo.txt'],
     );
+  });
+
+  it('a legacy client can call a tool on its declared root straight after connecting', async () => {
+    const dir = await createTestRoot();
+    const repoRoot = fileURLToPath(new URL('..', import.meta.url));
+    const entryPath = join(repoRoot, 'src', 'index.ts');
+    const transport = new StdioClientTransport({
+      command: process.execPath,
+      args: [entryPath],
+      cwd: repoRoot,
+      env: getDefaultEnvironment(),
+    });
+    const client = new Client(
+      { name: 'stdio-legacy-roots-test', version: '1.0.0' },
+      { capabilities: { roots: {} } },
+    );
+    try {
+      await writeFile(join(dir, 'a.txt'), 'hello');
+      client.setRequestHandler('roots/list', async () => {
+        await setTimeout(150); // slower than the tool call that follows connect()
+        return { roots: [{ uri: pathToFileURL(dir).href, name: 'workspace' }] };
+      });
+      await client.connect(transport);
+      assert.strictEqual(client.getProtocolEra(), 'legacy');
+      const result = await client.callTool({
+        name: 'stat',
+        arguments: { path: join(dir, 'a.txt') },
+      });
+      assert.notStrictEqual(result.isError, true);
+    } finally {
+      await client.close();
+      await transport.close();
+      await cleanupTestRoot(dir);
+    }
   });
 });
 
@@ -619,7 +667,7 @@ describe('Stdio subscription lease lifecycle', () => {
         rejection.error.message.includes('watcher slots remain (cap 1)'),
         rejection.error.message,
       );
-      assert.ok(rejection.error.message.includes('Reduce the resourceSubscriptions list'));
+      assert.ok(rejection.error.message.includes('Shorten the resourceSubscriptions list'));
 
       await harness.send({
         jsonrpc: '2.0',
@@ -790,6 +838,77 @@ describe('Stdio subscription lease lifecycle', () => {
       await cleanupTestRoot(tmpDir);
     }
   });
+
+  const collisions: [string, (uri: string) => JSONRPCMessage][] = [
+    [
+      'STDIO-020: a request reusing an open listen ID is refused and keeps the lease',
+      (_uri: string) => ({
+        jsonrpc: '2.0',
+        id: 'dup',
+        method: 'tools/list',
+        params: { _meta: MODERN_META },
+      }),
+    ],
+    [
+      'STDIO-021: a duplicate listen ID is refused and keeps the first lease',
+      (uri: string) => ({
+        jsonrpc: '2.0',
+        id: 'dup',
+        method: 'subscriptions/listen',
+        params: { _meta: MODERN_META, notifications: { resourceSubscriptions: [uri] } },
+      }),
+    ],
+    [
+      'STDIO-022: a reused listen ID with an oversized progress token keeps the lease',
+      (_uri: string) => ({
+        jsonrpc: '2.0',
+        id: 'dup',
+        method: 'tools/list',
+        params: {
+          _meta: { ...MODERN_META, progressToken: 'p'.repeat(MAX_STDIO_REQUEST_ID_BYTES + 1) },
+        },
+      }),
+    ],
+  ];
+  for (const [label, collide] of collisions) {
+    it(label, async () => {
+      const tmpDir = await createTestRoot();
+      const harness = await createRawStdioServer(tmpDir, { FS_MAX_WATCHERS: '1' });
+      try {
+        const sharedUri = buildFileResourceUri(await writeTestFile(tmpDir, 'shared.txt', 's'));
+        const otherUri = buildFileResourceUri(await writeTestFile(tmpDir, 'other.txt', 'o'));
+        await discoverModern(harness);
+
+        await harness.send({
+          jsonrpc: '2.0',
+          id: 'dup',
+          method: 'subscriptions/listen',
+          params: { _meta: MODERN_META, notifications: { resourceSubscriptions: [sharedUri] } },
+        });
+        assert.ok('method' in (await harness.nextMessage()));
+
+        await harness.send(collide(sharedUri));
+        const collision = await harness.nextMessage();
+        assert.ok('error' in collision, JSON.stringify(collision));
+        assert.strictEqual(collision.id, 'dup');
+        assert.strictEqual(collision.error.code, ProtocolErrorCode.InvalidRequest);
+
+        await harness.send({
+          jsonrpc: '2.0',
+          id: 'other',
+          method: 'subscriptions/listen',
+          params: { _meta: MODERN_META, notifications: { resourceSubscriptions: [otherUri] } },
+        });
+        const blocked = await harness.nextMessage();
+        assert.ok('error' in blocked, JSON.stringify(blocked));
+        // The shared lease still holds the only watcher slot.
+        assert.strictEqual(blocked.error.code, ProtocolErrorCode.InvalidParams);
+      } finally {
+        await harness.close();
+        await cleanupTestRoot(tmpDir);
+      }
+    });
+  }
 
   it('STDIO-011: an SDK version rejection releases an acquired watcher lease', async () => {
     const tmpDir = await createTestRoot();

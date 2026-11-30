@@ -4,11 +4,12 @@ import { basename, extname, resolve, sep } from 'node:path';
 
 import * as z from 'zod/v4';
 
+import { parseEnvInt } from '../core/config.ts';
 import { ErrorCode, FsError } from '../core/errors.ts';
 import { runBinary } from '../core/exec.ts';
 import { detectMimeType } from '../core/mime.ts';
 import { RequiredPath } from '../core/schema.ts';
-import { MIB, parseEnvInt } from '../core/util.ts';
+import { MIB } from '../core/util.ts';
 import type { ToolDef } from './define.ts';
 import { defineTool } from './define.ts';
 
