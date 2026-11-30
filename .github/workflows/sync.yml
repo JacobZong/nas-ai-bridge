@@ -32,6 +32,7 @@ env:
   MCP_IMAGE: ghcr.io/jacobzong/nas-ai-bridge-mcp
   CONVERTER_IMAGE: ghcr.io/jacobzong/nas-ai-bridge-converter
   SOURCE_URL: https://github.com/${{ github.repository }}
+  XBERG_MIRROR: ghcr.io/jacobzong/xberg-core
 
 jobs:
   sync:
@@ -80,6 +81,10 @@ jobs:
             echo "$latest" > upstream/filesystem-mcp.version
             git add upstream/filesystem-mcp.version
             git commit -m "chore: record filesystem-mcp $latest"
+            # Keep patches/ (our changes as files, see patches/README.md) in step with the new base.
+            patches/patches.sh generate
+            git add patches
+            git diff --cached --quiet || git commit -m "chore: regenerate patches for filesystem-mcp $latest"
             changed=true
           fi
 
@@ -93,6 +98,9 @@ jobs:
             changed=true
           fi
           echo "changed=$changed" >> "$GITHUB_OUTPUT"
+
+      - name: Check patches (upstream tag + patches/ must rebuild mcp/ exactly)
+        run: patches/patches.sh check
 
       - uses: actions/setup-node@v6
         with:
@@ -119,8 +127,10 @@ jobs:
           python3 tests/make_fixtures.py "$RUNNER_TEMP/fixtures" mcp-candidate
           python3 tests/integration.py mcp-candidate "$RUNNER_TEMP/fixtures" converter-candidate
 
-      - name: Publish both images and push main
+      - name: Publish both images, push main and record a release
         if: github.ref == 'refs/heads/main' && (steps.upstream.outputs.changed == 'true' || inputs.force_publish)
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
           sha=$(git rev-parse HEAD)
@@ -132,8 +142,115 @@ jobs:
             docker push "$2:nas-$sha"
           done
           git push origin HEAD:main
+
+          # A restorable snapshot: upstream version, our patches and both image digests.
+          digest() { docker buildx imagetools inspect "$1" --format '{{json .Manifest}}' | jq -r .digest; }
+          version=$(cat upstream/filesystem-mcp.version)
+          xberg=$(sed -n 's|^FROM ghcr.io/xberg-io/xberg:core@\(sha256:[0-9a-f]*\)$|\1|p' converter/Dockerfile)
+          tar -czf "$RUNNER_TEMP/patches-nas-$sha.tar.gz" patches upstream/filesystem-mcp.version converter/Dockerfile
           {
-            echo "### Published nas-$sha"
-            echo "- filesystem-mcp $(cat upstream/filesystem-mcp.version)"
-            echo "- $(grep '^FROM' converter/Dockerfile)"
-          } >> "$GITHUB_STEP_SUMMARY"
+            echo "Snapshot of what \`:nas-$sha\` was built from. Restore steps: README, 「官方下架時如何切到備份」."
+            echo
+            echo "| | |"
+            echo "|---|---|"
+            echo "| filesystem-mcp upstream | \`$version\` (official j0hanz/filesystem-mcp, backup JacobZong/filesystem-mcp) |"
+            echo "| our patches | \`patches-nas-$sha.tar.gz\` (\`patches/patches.sh rebuild\` on top of \`$version\`) |"
+            echo "| \`$MCP_IMAGE:nas-$sha\` | \`$(digest "$MCP_IMAGE:nas-$sha")\` |"
+            echo "| \`$CONVERTER_IMAGE:nas-$sha\` | \`$(digest "$CONVERTER_IMAGE:nas-$sha")\` |"
+            echo "| Xberg core base | \`ghcr.io/xberg-io/xberg:core@$xberg\` (backup \`$XBERG_MIRROR@$xberg\`) |"
+          } > "$RUNNER_TEMP/release.md"
+          gh release create "nas-$sha" --target "$sha" --title "nas-${sha:0:12}" \
+            --notes-file "$RUNNER_TEMP/release.md" "$RUNNER_TEMP/patches-nas-$sha.tar.gz"
+          cat "$RUNNER_TEMP/release.md" >> "$GITHUB_STEP_SUMMARY"
+
+  # Backups only; nothing here feeds the images we publish (see README, "官方下架時").
+  # Runs after sync so it sees a digest that sync just pinned and pushed to main.
+  backup:
+    needs: sync
+    if: always() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      issues: write # upstream-guard issues
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.ref == 'refs/heads/main' && 'main' || github.sha }}
+
+      - name: Mirror the pinned Xberg core into our GHCR
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          digest=$(sed -n 's|^FROM ghcr.io/xberg-io/xberg:core@\(sha256:[0-9a-f]*\)$|\1|p' converter/Dockerfile)
+          [ -n "$digest" ] || { echo "::error::No pinned ghcr.io/xberg-io/xberg:core digest in converter/Dockerfile"; exit 1; }
+          short=${digest#sha256:}; short=${short:0:12}
+          if docker buildx imagetools inspect "$XBERG_MIRROR:core-$short" >/dev/null 2>&1; then
+            echo "$XBERG_MIRROR:core-$short already mirrored"
+          else
+            # Same manifest copied as is (no rebuild), so the digest stays the official one.
+            docker buildx imagetools create -t "$XBERG_MIRROR:core-$short" -t "$XBERG_MIRROR:core" "ghcr.io/xberg-io/xberg:core@$digest"
+          fi
+          mirrored=$(docker buildx imagetools inspect "$XBERG_MIRROR:core-$short" --format '{{json .Manifest}}' | jq -r .digest)
+          echo "official $digest -> $XBERG_MIRROR:core-$short $mirrored" | tee -a "$GITHUB_STEP_SUMMARY"
+          [ "$mirrored" = "$digest" ] || echo "::warning::Mirror digest differs from the official one"
+
+      # Owner decision MP-262-1: fast-forward only; stop on rewritten history, a deleted
+      # or moved tag, a >30% shrink, a changed LICENSE, or a repo that is gone. A stop
+      # keeps the backup as is and opens an `upstream-guard` issue; while any such
+      # issue is open, fork syncs stay off until the owner closes it.
+      - name: Guard and sync forks (fast-forward only, never forced)
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORK_SYNC_TOKEN: ${{ secrets.FORK_SYNC_TOKEN }}
+        run: |
+          run_url="$SOURCE_URL/actions/runs/$GITHUB_RUN_ID"
+          gh label create upstream-guard --color B60205 --description "Backup sync stopped; see README" 2>/dev/null || true
+          gh label create upstream-unreachable --color FBCA04 --description "Upstream could not be reached" 2>/dev/null || true
+          open_guard=$(gh issue list --state open --label upstream-guard --json number -q '.[].number' | tr '\n' ' ')
+          if [ -n "$open_guard" ]; then
+            echo "::warning::Fork backups paused: upstream-guard issue(s) open: $open_guard. Close after review to resume."
+            exit 0
+          fi
+          status=0
+          while read -r -u 3 upstream fork branch merged; do
+            set +e; reasons=$(.github/scripts/upstream-guard.sh "$upstream" "$fork" "$branch" $merged); rc=$?; set -e
+            unreach="Upstream unreachable: $upstream"
+            if [ $rc -eq 3 ]; then
+              # Not a rule yet: retry tomorrow; the third day in a row counts as rule 6.
+              n=$(gh issue list --state open --search "\"$unreach\" in:title" --json number -q '.[0].number')
+              if [ -z "$n" ]; then
+                gh issue create --title "$unreach" --label upstream-unreachable --body "Day 1. $run_url"
+              else
+                gh issue comment "$n" --body "Still unreachable. $run_url"
+                days=$(( $(gh issue view "$n" --json comments -q '.comments | length') + 1 ))
+                [ "$days" -lt 3 ] || gh issue edit "$n" --add-label upstream-guard
+              fi
+              echo "::warning::$upstream unreachable; $fork not synced"
+              status=1; continue
+            fi
+            n=$(gh issue list --state open --search "\"$unreach\" in:title" --json number -q '.[0].number')
+            [ -z "$n" ] || gh issue close "$n" --comment "Reachable again. $run_url"
+            if [ $rc -ne 0 ]; then
+              {
+                echo "The backup sync of \`$upstream\` into \`$fork\` ($branch) stopped. The fork and its tags were left as they were."
+                echo
+                echo "Rules that fired (numbers as in README, 上游備份保護規則):"
+                echo "$reasons" | sed 's/^/- /'
+                echo
+                echo "Review, then close this issue to let the next nightly run resume. Run: $run_url"
+              } > "$RUNNER_TEMP/guard.md"
+              gh issue create --title "Backup guard stopped $upstream" --label upstream-guard --body-file "$RUNNER_TEMP/guard.md"
+              echo "::error::Backup guard stopped $upstream: $(echo "$reasons" | tr '\n' ';')"
+              status=1; continue
+            fi
+            if [ -z "$FORK_SYNC_TOKEN" ]; then
+              echo "::warning::FORK_SYNC_TOKEN is not set; $fork not synced."
+              continue
+            fi
+            GH_TOKEN=$FORK_SYNC_TOKEN .github/scripts/sync-fork.sh "$upstream" "$fork" "$branch" | tee -a "$GITHUB_STEP_SUMMARY" || status=1
+          done 3<<EOF
+          j0hanz/filesystem-mcp JacobZong/filesystem-mcp upstream-main $(cat upstream/filesystem-mcp.version)
+          xberg-io/xberg JacobZong/xberg main
+          EOF
+          exit $status
