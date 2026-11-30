@@ -1,0 +1,11 @@
+# Our patches on top of upstream filesystem-mcp, applied in this order.
+# Each file belongs to exactly one patch. Format: <patch-name> <file> [<file> ...]
+# Paths are relative to mcp/ (the upstream repo root).
+0001-runtime-helpers   Dockerfile knip.json src/core/exec.ts src/tools/define.ts
+0002-read-pdf-pages    src/tools/read-pdf-pages.ts __tests__/read-pdf-pages.test.ts
+0003-read-document     src/tools/read-document.ts __tests__/read-documents.test.ts
+0004-read-video-frames src/tools/read-video-frames.ts
+0005-locate            src/core/file-index.ts src/tools/locate.ts __tests__/file-index-persist.test.ts
+0006-write-binary      src/tools/write-binary.ts __tests__/write-binary.test.ts
+0007-read-auto-routing src/tools/read-route.ts src/tools/read.ts __tests__/read-route-locate.test.ts
+0008-register-tools    src/tools/index.ts __tests__/tools.test.ts __tests__/contract.test.ts.snapshot mcpb/manifest.json

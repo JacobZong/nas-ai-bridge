@@ -15,6 +15,7 @@
 | 路徑 | 內容 | 來源 |
 |---|---|---|
 | `mcp/` | filesystem-mcp 原始碼與我們的補丁（`read_pdf_pages`、`read_document`、`read_video_frames`、`locate`、`write_binary`、`read` 自動分流） | 上游 [j0hanz/filesystem-mcp](https://github.com/j0hanz/filesystem-mcp)（MIT），以 git subtree 保留完整歷史 |
+| `patches/` | 同一批補丁拆成 8 個 `.patch`，可在任何一份上游 tag 上重建 `mcp/` | 由 `patches/patches.sh` 產生，CI 檢查一致，見 `patches/README.md` |
 | `converter/` | 只有一個 Dockerfile，以 digest 釘住 Xberg core | 上游 [xberg-io/xberg](https://github.com/xberg-io/xberg)（MIT），不複製原始碼 |
 | `deploy/nas/` | NAS 上的 compose、frpc 範本 | 密鑰只在 NAS 的 `.env`，見 `.env.example` |
 | `deploy/vultr/` | frps、限速、告警、品牌登入頁 | 密鑰只在 Vultr 主機 |
@@ -37,7 +38,9 @@
 1. 上游 filesystem-mcp 有新版 → `git subtree pull` 合進 `mcp/`；有衝突就停下、不發布，並開一張 issue（同一版只開一張）列出衝突檔，提醒在 PR 裡手動合併。
 2. Xberg core 有新建置 → 更新 `converter/Dockerfile` 的 digest。
 3. 跑 `mcp/` 的完整測試，建兩個映像，用 `tests/` 把兩者一起跑整合測試。
-4. 全過且有變動才發布兩個映像並推回 `main`。
+4. 全過且有變動才發布兩個映像並推回 `main`，同時建 GitHub Release `nas-<commit>`：附補丁打包、上游版本、兩個映像 digest，當可還原的快照。
+
+每次（含 PR）都跑 `patches/patches.sh check`：上游 tag 套上 `patches/` 必須和 `mcp/` 完全一致；上游同步成功後自動重產補丁並提交。
 
 手動強制發布：
 
@@ -63,8 +66,25 @@ PR 與 push 只跑測試，不發布。
 
 1. **Xberg 官方映像不見了**（converter 建不起來）：把 `converter/Dockerfile` 的 `FROM ghcr.io/xberg-io/xberg:core@<digest>` 改成 `FROM ghcr.io/jacobzong/xberg-core@<同一個 digest>`，開 PR 跑完測試再合併、`force_publish`。Xberg 不會再升級，自動流程讀不到官方新版時會略過這一步。
 2. **Xberg 官方原始碼也不見了、又需要新版**：從 `JacobZong/xberg` 用上游的 `docker/Dockerfile.core` 自己建（大型 Rust 專案，GitHub runner 上約需 1.5–3 小時，尚未實測），推到 `ghcr.io/jacobzong/xberg-core` 後照第 1 步改 `FROM`。
-3. **filesystem-mcp 官方 repo 不見了**：`mcp/` 已經有完整原始碼，照常能建置與發布；把 `sync.yml` 裡的 `j0hanz/filesystem-mcp` 換成 `JacobZong/filesystem-mcp`（release 改讀 tag），之後就只會停在備份的最後一版。
+3. **filesystem-mcp 官方 repo 不見了**：`mcp/` 已經有完整原始碼，照常能建置與發布；把 `sync.yml` 裡的 `j0hanz/filesystem-mcp` 換成 `JacobZong/filesystem-mcp`（release 改讀 tag），之後就只會停在備份的最後一版。`patches/patches.sh` 取不到官方 tag 時會自動改用 fork。
 4. **備份本身**：官方下架或改寫歷史時，備份停在最後一次正常同步的版本，不會被清掉。
+
+### 從備份還原成某次發佈的狀態（例如改到自己部署的專案）
+
+以 Release `nas-<commit>` 為準（每次發佈一個；Release 內文列出上游版本與 digest）：
+
+1. **原始碼**：fork `JacobZong/filesystem-mcp` 的 tag（Release 上寫的版本，目前 `v2.23.0`）＋ 該 Release 附的 `patches-nas-<commit>.tar.gz`。
+   ```bash
+   git clone https://github.com/JacobZong/nas-ai-bridge.git && cd nas-ai-bridge
+   git checkout nas-<commit>   # 或解開 Release 附的 tar.gz 覆蓋 patches/ 與 upstream/
+   patches/patches.sh rebuild /tmp/filesystem-mcp https://github.com/JacobZong/filesystem-mcp.git
+   ```
+   `/tmp/filesystem-mcp` 就是當次的 `mcp/`（上游 tag ＋ 8 個補丁，依 `patches/series` 套用）。
+2. **converter**：`FROM ghcr.io/jacobzong/xberg-core@<Release 上的 Xberg digest>`，其餘照 `converter/Dockerfile`（含 `ENV XBERG_ALLOW_UNAUTHENTICATED=true`）。
+3. **不重建、直接用映像**：compose 改成 Release 上的兩個 `:nas-<commit>`（或它們的 digest）。
+4. 驗證：`docker build` 兩個映像後跑 `tests/integration.py`，部署後跑 `nas_mcp_check.py --e2e`。
+
+PR #3 演練過第 1 步：在暫存目錄從 fork 的 `v2.23.0` 套 8 個補丁，結果和 `mcp/` 逐檔一致（295 個檔，`diff -r` 無差異）。
 
 ## 部署
 

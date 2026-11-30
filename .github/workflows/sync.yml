@@ -81,6 +81,10 @@ jobs:
             echo "$latest" > upstream/filesystem-mcp.version
             git add upstream/filesystem-mcp.version
             git commit -m "chore: record filesystem-mcp $latest"
+            # Keep patches/ (our changes as files, see patches/README.md) in step with the new base.
+            patches/patches.sh generate
+            git add patches
+            git diff --cached --quiet || git commit -m "chore: regenerate patches for filesystem-mcp $latest"
             changed=true
           fi
 
@@ -94,6 +98,9 @@ jobs:
             changed=true
           fi
           echo "changed=$changed" >> "$GITHUB_OUTPUT"
+
+      - name: Check patches (upstream tag + patches/ must rebuild mcp/ exactly)
+        run: patches/patches.sh check
 
       - uses: actions/setup-node@v6
         with:
@@ -120,8 +127,10 @@ jobs:
           python3 tests/make_fixtures.py "$RUNNER_TEMP/fixtures" mcp-candidate
           python3 tests/integration.py mcp-candidate "$RUNNER_TEMP/fixtures" converter-candidate
 
-      - name: Publish both images and push main
+      - name: Publish both images, push main and record a release
         if: github.ref == 'refs/heads/main' && (steps.upstream.outputs.changed == 'true' || inputs.force_publish)
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
           sha=$(git rev-parse HEAD)
@@ -133,11 +142,26 @@ jobs:
             docker push "$2:nas-$sha"
           done
           git push origin HEAD:main
+
+          # A restorable snapshot: upstream version, our patches and both image digests.
+          digest() { docker buildx imagetools inspect "$1" --format '{{json .Manifest}}' | jq -r .digest; }
+          version=$(cat upstream/filesystem-mcp.version)
+          xberg=$(sed -n 's|^FROM ghcr.io/xberg-io/xberg:core@\(sha256:[0-9a-f]*\)$|\1|p' converter/Dockerfile)
+          tar -czf "$RUNNER_TEMP/patches-nas-$sha.tar.gz" patches upstream/filesystem-mcp.version converter/Dockerfile
           {
-            echo "### Published nas-$sha"
-            echo "- filesystem-mcp $(cat upstream/filesystem-mcp.version)"
-            echo "- $(grep '^FROM' converter/Dockerfile)"
-          } >> "$GITHUB_STEP_SUMMARY"
+            echo "Snapshot of what \`:nas-$sha\` was built from. Restore steps: README, 「官方下架時如何切到備份」."
+            echo
+            echo "| | |"
+            echo "|---|---|"
+            echo "| filesystem-mcp upstream | \`$version\` (official j0hanz/filesystem-mcp, backup JacobZong/filesystem-mcp) |"
+            echo "| our patches | \`patches-nas-$sha.tar.gz\` (\`patches/patches.sh rebuild\` on top of \`$version\`) |"
+            echo "| \`$MCP_IMAGE:nas-$sha\` | \`$(digest "$MCP_IMAGE:nas-$sha")\` |"
+            echo "| \`$CONVERTER_IMAGE:nas-$sha\` | \`$(digest "$CONVERTER_IMAGE:nas-$sha")\` |"
+            echo "| Xberg core base | \`ghcr.io/xberg-io/xberg:core@$xberg\` (backup \`$XBERG_MIRROR@$xberg\`) |"
+          } > "$RUNNER_TEMP/release.md"
+          gh release create "nas-$sha" --target "$sha" --title "nas-${sha:0:12}" \
+            --notes-file "$RUNNER_TEMP/release.md" "$RUNNER_TEMP/patches-nas-$sha.tar.gz"
+          cat "$RUNNER_TEMP/release.md" >> "$GITHUB_STEP_SUMMARY"
 
   # Backups only; nothing here feeds the images we publish (see README, "官方下架時").
   # Runs after sync so it sees a digest that sync just pinned and pushed to main.
