@@ -8,9 +8,10 @@ import { after, before, describe, it } from 'node:test';
 
 import { ErrorCode } from '../src/core/errors.ts';
 import { buildFileResourceUri } from '../src/core/file-uri.ts';
-import { PageSnapshotStore } from '../src/core/store.ts';
-import { jsonByteBound, jsonBytesOver, MAX_OUTBOUND_RESULT_BYTES, MIB } from '../src/core/util.ts';
-import { createServer } from '../src/server.ts';
+import { MAX_MATCH_LINE_CHARS } from '../src/core/fmt.ts';
+import { jsonByteBound, MAX_OUTBOUND_RESULT_BYTES } from '../src/core/outbound.ts';
+import { MIB } from '../src/core/util.ts';
+import { createRuntimeState, createServer } from '../src/server.ts';
 import {
   cleanupTestRoot,
   createStdioClient,
@@ -19,6 +20,11 @@ import {
   firstTextBlock,
   withBoundary,
 } from './helpers.ts';
+
+// search_text clips each match line to MAX_MATCH_LINE_CHARS, so one match can
+// no longer overflow stdio. A search overflows by match count instead: many
+// clipped matches, each carried in both the text and the metadata.
+const LONG_LINE = 'x'.repeat(MAX_MATCH_LINE_CHARS + 100);
 
 describe('outbound result limits', { timeout: 60_000 }, () => {
   let root: string;
@@ -39,6 +45,8 @@ describe('outbound result limits', { timeout: 60_000 }, () => {
   let dryRunFile: string;
   let imageFile: string;
   let mediumFile: string;
+  let nearLimitFile: string;
+  let appendFile: string;
 
   before(async () => {
     root = await createTestRoot();
@@ -58,9 +66,12 @@ describe('outbound result limits', { timeout: 60_000 }, () => {
     dryRunFile = join(root, 'dry-run.txt');
     imageFile = join(root, 'large.png');
     mediumFile = join(root, 'medium.txt');
+    nearLimitFile = join(root, 'near-limit.txt');
+    appendFile = join(root, 'append.txt');
     await Promise.all([
-      writeFile(longLines, `NEEDLE${'x'.repeat(3 * MIB - 6)}\n`.repeat(2)),
-      writeFile(escapedLine, `NEEDLE${'"'.repeat(3 * MIB - 6)}\n`),
+      writeFile(longLines, `NEEDLE${LONG_LINE}\n`.repeat(6000)),
+      // Read, not search: one clipped match is too small to overflow.
+      writeFile(escapedLine, `NEEDLE${'"'.repeat(6 * MIB - 6)}\n`),
       writeFile(smallEscapedLine, `NEEDLE${'"'.repeat(MIB - 6)}\n`),
       writeFile(recoveryFile, 'connection survived\n'),
       writeFile(diffA, `${'a'.repeat(6 * MIB)}\n`),
@@ -70,15 +81,18 @@ describe('outbound result limits', { timeout: 60_000 }, () => {
       writeFile(quotedResourceFile, '"'.repeat(6 * MIB)),
       // Past the default 10 MiB FS_MAX_FILE_SIZE the harness runs with.
       writeFile(overLimitFile, 'x'.repeat(11 * MIB)),
-      writeFile(cachedFile, `NEEDLE${'"'.repeat(MIB)}\n`.repeat(3)),
+      writeFile(cachedFile, `NEEDLE${'"'.repeat(MAX_MATCH_LINE_CHARS + 100)}\n`.repeat(4000)),
       writeFile(smallCachedFile, 'NEEDLE\n'.repeat(3)),
-      writeFile(pagedFile, `${`NEEDLE${'x'.repeat(3 * MIB - 6)}\n`.repeat(2)}NEEDLE\n`),
+      writeFile(pagedFile, `NEEDLE${LONG_LINE}\n`.repeat(8000)),
       writeFile(dryRunFile, `NEEDLE${'a'.repeat(6 * MIB)}\n`),
       writeFile(
         imageFile,
         Buffer.concat([Buffer.from('89504e470d0a1a0a', 'hex'), Buffer.alloc(8 * MIB)]),
       ),
       writeFile(mediumFile, `${'x'.repeat(99)}\n`.repeat(40_000)),
+      // Under the 10 MiB file size limit, over the stdio Message limit.
+      writeFile(nearLimitFile, `${'x'.repeat(99)}\n`.repeat(103_000).slice(0, 10_300_000)),
+      writeFile(appendFile, 'x'.repeat(2 * MIB)),
     ]);
     harness = await createStdioClient(root, { FS_ROOT_BOUNDARY: root });
   });
@@ -123,7 +137,7 @@ describe('outbound result limits', { timeout: 60_000 }, () => {
     const result = await harness.client.callTool(
       {
         name: 'search_text',
-        arguments: { path: longLines, searchPattern: 'NEEDLE', maxResults: 2 },
+        arguments: { path: longLines, searchPattern: 'NEEDLE', maxResults: 6000 },
       },
       { timeout: 5000 },
     );
@@ -145,12 +159,10 @@ describe('outbound result limits', { timeout: 60_000 }, () => {
     assert.ok(metadata.nextCursor);
   });
 
-  it('counts JSON escaping even for one match and permits smaller escaped content', async () => {
+  it('counts JSON escaping, not only raw size, and permits smaller escaped content', async () => {
+    // 6 MiB of quotes is under the limit raw and over it once escaped.
     const result = await harness.client.callTool(
-      {
-        name: 'search_text',
-        arguments: { path: escapedLine, searchPattern: 'NEEDLE', maxResults: 1 },
-      },
+      { name: 'read', arguments: { path: escapedLine } },
       { timeout: 5000 },
     );
     assert.strictEqual(result.isError, true);
@@ -158,15 +170,11 @@ describe('outbound result limits', { timeout: 60_000 }, () => {
     await assertRecovery();
 
     const small = await harness.client.callTool(
-      {
-        name: 'search_text',
-        arguments: { path: smallEscapedLine, searchPattern: 'NEEDLE', maxResults: 1 },
-      },
+      { name: 'read', arguments: { path: smallEscapedLine } },
       { timeout: 5000 },
     );
     assert.notStrictEqual(small.isError, true);
-    const metadata = small._meta as { matches: { content: string }[] };
-    assert.strictEqual(metadata.matches[0]?.content, `NEEDLE${'"'.repeat(MIB - 6)}`);
+    assert.strictEqual(firstTextBlock(small).text, `NEEDLE${'"'.repeat(MIB - 6)}\n`);
   });
 
   it('refuses oversized diffs without losing the connection', async () => {
@@ -193,10 +201,7 @@ describe('outbound result limits', { timeout: 60_000 }, () => {
       new RegExp(`\\(at least ${String(4 * Math.ceil((8 * MIB) / 3))} bytes`),
     );
     // Under it on disk, over it once escaped: measured as encoded.
-    await assertResourceTooLarge(
-      buildFileResourceUri(quotedResourceFile),
-      /\(\d+ bytes once JSON-encoded/,
-    );
+    await assertResourceTooLarge(buildFileResourceUri(quotedResourceFile), /\(\d+ bytes as JSON/);
     const result = await harness.client.readResource(
       { uri: buildFileResourceUri(recoveryFile) },
       { timeout: 5000 },
@@ -221,8 +226,9 @@ describe('outbound result limits', { timeout: 60_000 }, () => {
   });
 
   it('withholds a cached-result link that stdio could never read back', async () => {
-    // The full set stores as ~6 MiB, under the store's cap, but resources/read
-    // re-encodes it as one JSON string, past the stdio limit.
+    // The 4000-match set stores under the store's cap (its text is JSON, so
+    // quotes already double), but resources/read re-encodes that text as one
+    // JSON string, past the stdio limit.
     const page = await harness.client.callTool(
       {
         name: 'search_text',
@@ -275,12 +281,13 @@ describe('outbound result limits', { timeout: 60_000 }, () => {
         await harness.client.listResources(undefined, { timeout: 5000, cacheMode: 'bypass' })
       ).resources.map((resource) => resource.uri);
     const before = new Set(await listed());
-    // Two 3 MiB matches overflow the page; the whole set (all three) fits
-    // the store, so it is cached, with a snapshot, before the refusal.
+    // 5500 clipped matches overflow the page (text and metadata both carry
+    // them); the whole 8000-match set fits the store, so it is cached, with a
+    // snapshot, before the refusal.
     const result = await harness.client.callTool(
       {
         name: 'search_text',
-        arguments: { path: pagedFile, searchPattern: 'NEEDLE', maxResults: 2 },
+        arguments: { path: pagedFile, searchPattern: 'NEEDLE', maxResults: 5500 },
       },
       { timeout: 5000 },
     );
@@ -294,7 +301,11 @@ describe('outbound result limits', { timeout: 60_000 }, () => {
   it('a refused first page takes back its page snapshot too', async () => {
     // In memory, so the test holds the store; the guard keys on the transport
     // value, not the wire. Record what each call's view creates.
-    const pageStore = new PageSnapshotStore();
+    const state = createRuntimeState(
+      { cliAllowedDirs: [root] },
+      { maxReadResultBytes: MAX_OUTBOUND_RESULT_BYTES },
+    );
+    const { pageStore } = state;
     const created: { snapshotId: string; queryKey: string }[] = [];
     const forCall = pageStore.forCall.bind(pageStore);
     pageStore.forCall = () => {
@@ -310,7 +321,7 @@ describe('outbound result limits', { timeout: 60_000 }, () => {
     await withBoundary(root, async () => {
       const serverCtx = await createServer(
         { cliAllowedDirs: [root] },
-        { transport: 'stdio', pageStore },
+        { transport: 'stdio', state },
       );
       const client = new Client({ name: 'page-store-probe', version: '1.0.0' });
       const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
@@ -318,7 +329,7 @@ describe('outbound result limits', { timeout: 60_000 }, () => {
       try {
         const result = await client.callTool({
           name: 'search_text',
-          arguments: { path: pagedFile, searchPattern: 'NEEDLE', maxResults: 2 },
+          arguments: { path: pagedFile, searchPattern: 'NEEDLE', maxResults: 5500 },
         });
         assert.strictEqual(result.isError, true);
         assert.match(firstTextBlock(result).text ?? '', /TOO_LARGE/);
@@ -332,6 +343,7 @@ describe('outbound result limits', { timeout: 60_000 }, () => {
       } finally {
         await client.close();
         await serverCtx.mcp.close();
+        state.dispose();
       }
     });
   });
@@ -353,7 +365,7 @@ describe('outbound result limits', { timeout: 60_000 }, () => {
     assert.strictEqual(result.isError, true);
     const text = firstTextBlock(result).text ?? '';
     assert.match(text, /TOO_LARGE.*stdio/);
-    assert.match(text, /\nNothing was written\. Preview fewer files or a smaller file/);
+    assert.match(text, /\nNothing was written\. Preview fewer or smaller files/);
     // The remedy replaces TOO_LARGE's default advice; a dry run has no head/tail.
     assert.doesNotMatch(text, /head\/tail/);
     assert.ok((await readFile(dryRunFile, 'utf8')).startsWith('NEEDLE'));
@@ -368,7 +380,8 @@ describe('outbound result limits', { timeout: 60_000 }, () => {
     const edit = (path: string) =>
       harness.client.callTool(
         { name: 'edit', arguments: { path, edits: [{ oldText: 'HEAD', newText: 'HEAD2' }] } },
-        { timeout: 5000 },
+        // Rewriting 10 MB took 2.6 to 4.1 s on Windows CI, and over 5 s once.
+        { timeout: 30_000 },
       );
     const bigResult = await edit(big);
     assert.ok(!bigResult.isError, firstTextBlock(bigResult).text);
@@ -385,7 +398,7 @@ describe('outbound result limits', { timeout: 60_000 }, () => {
     );
     assert.strictEqual(image.isError, true);
     const imageText = firstTextBlock(image).text ?? '';
-    assert.match(imageText, /^TOO_LARGE: .*stdio message limit\)\.\nThis media file is too large/);
+    assert.match(imageText, /^TOO_LARGE: .*stdio limit\)\.\nThis media file is too large/);
     assert.doesNotMatch(imageText, /head\/tail/);
     await assertRecovery();
 
@@ -404,7 +417,7 @@ describe('outbound result limits', { timeout: 60_000 }, () => {
     );
     assert.strictEqual(result.isError, true);
     const text = firstTextBlock(result).text ?? '';
-    assert.match(text, /^TOO_LARGE: .*stdio message limit\)\.\nThis binary file is too large/);
+    assert.match(text, /^TOO_LARGE: .*stdio limit\)\.\nThis binary file is too large/);
     assert.doesNotMatch(text, /head, tail/);
     await assertRecovery();
   });
@@ -420,6 +433,78 @@ describe('outbound result limits', { timeout: 60_000 }, () => {
     assert.ok(Buffer.byteLength(JSON.stringify(result), 'utf8') < MAX_OUTBOUND_RESULT_BYTES);
   });
 
+  it('read of a slice links nothing stdio would refuse', async () => {
+    const result = await harness.client.callTool(
+      { name: 'read', arguments: { path: nearLimitFile, head: 1 } },
+      { timeout: 5000 },
+    );
+    assert.notStrictEqual(result.isError, true);
+    const metadata = result._meta as { results: { value?: { resourceUri?: string } }[] };
+    assert.ok(metadata.results[0]?.value);
+    assert.strictEqual(metadata.results[0].value.resourceUri, undefined);
+    assert.ok(!result.content.some((block) => block.type === 'resource_link'));
+  });
+
+  it('read of an svg slice links nothing base64 overflows', async () => {
+    // resources/read serves svg as base64: under the limit raw, over it encoded.
+    const svg = join(root, 'large.svg');
+    await writeFile(
+      svg,
+      `<svg xmlns="http://www.w3.org/2000/svg">\n${'x'.repeat(8_000_000)}\n</svg>\n`,
+    );
+    const result = await harness.client.callTool(
+      { name: 'read', arguments: { path: svg, head: 1 } },
+      { timeout: 5000 },
+    );
+    assert.notStrictEqual(result.isError, true, firstTextBlock(result).text);
+    const metadata = result._meta as { results: { value?: { resourceUri?: string } }[] };
+    assert.ok(metadata.results[0]?.value);
+    assert.strictEqual(metadata.results[0].value.resourceUri, undefined);
+    assert.ok(!result.content.some((block) => block.type === 'resource_link'));
+  });
+
+  it('read of an svg slice whose base64 alone fills the limit links nothing', async () => {
+    // 3/4 of the limit encodes to exactly the limit; the resource wrapper tips it over.
+    const svg = join(root, 'edge.svg');
+    const open = '<svg xmlns="http://www.w3.org/2000/svg">\n';
+    const close = '\n</svg>\n';
+    const size = 3 * (MAX_OUTBOUND_RESULT_BYTES / 4);
+    await writeFile(svg, `${open}${'x'.repeat(size - open.length - close.length)}${close}`);
+    const result = await harness.client.callTool(
+      { name: 'read', arguments: { path: svg, head: 1 } },
+      { timeout: 5000 },
+    );
+    assert.notStrictEqual(result.isError, true, firstTextBlock(result).text);
+    const metadata = result._meta as { results: { value?: { resourceUri?: string } }[] };
+    assert.ok(metadata.results[0]?.value);
+    assert.strictEqual(metadata.results[0].value.resourceUri, undefined);
+    assert.ok(!result.content.some((block) => block.type === 'resource_link'));
+  });
+
+  it('create append over stdio links a 2 MiB text file', async () => {
+    const result = await harness.client.callTool(
+      {
+        name: 'create',
+        arguments: { files: [{ path: appendFile, content: 'x\n', append: true }] },
+      },
+      { timeout: 5000 },
+    );
+    assert.notStrictEqual(result.isError, true, firstTextBlock(result).text);
+    assert.ok(result.content.some((block) => block.type === 'resource_link'));
+  });
+
+  it('create append over stdio links no binary file base64 overflows', async () => {
+    // Under the limit raw, over it as base64.
+    const zeros = join(root, 'append-zeros.bin');
+    await writeFile(zeros, Buffer.alloc(8 * MIB));
+    const result = await harness.client.callTool(
+      { name: 'create', arguments: { files: [{ path: zeros, content: 'x', append: true }] } },
+      { timeout: 5000 },
+    );
+    assert.notStrictEqual(result.isError, true, firstTextBlock(result).text);
+    assert.ok(!result.content.some((block) => block.type === 'resource_link'));
+  });
+
   it('preserves oversized tool and resource results over HTTP', async () => {
     await withBoundary(root, async () => {
       const http = await createTestHttpHarness([root]);
@@ -427,15 +512,18 @@ describe('outbound result limits', { timeout: 60_000 }, () => {
         const result = await http.client.callTool(
           {
             name: 'search_text',
-            arguments: { path: longLines, searchPattern: 'NEEDLE', maxResults: 2 },
+            arguments: { path: longLines, searchPattern: 'NEEDLE', maxResults: 6000 },
           },
           { timeout: 5000 },
         );
         assert.notStrictEqual(result.isError, true);
         assert.ok(Buffer.byteLength(JSON.stringify(result), 'utf8') > 10 * MIB);
         const metadata = result._meta as { matches: { content: string }[] };
-        assert.strictEqual(metadata.matches.length, 2);
-        assert.ok(metadata.matches.every((match) => match.content.length === 3 * MIB));
+        assert.strictEqual(metadata.matches.length, 6000);
+        assert.ok(
+          metadata.matches.every((match) => match.content.length <= MAX_MATCH_LINE_CHARS + 32),
+          'each match is clipped',
+        );
 
         const diff = await http.client.callTool(
           { name: 'diff', arguments: { a: diffA, b: diffB } },
@@ -468,53 +556,5 @@ describe('outbound result limits', { timeout: 60_000 }, () => {
         await http.close();
       }
     });
-  });
-});
-
-describe('encoded result size bound', () => {
-  it('never undercounts what JSON.stringify writes', () => {
-    const samples: unknown[] = [
-      '',
-      'plain ascii',
-      '"\\\n\t\u0000\u001f\u007f',
-      '\ud800 lone \udfff surrogates',
-      // The worst cases: six bytes for every code unit.
-      '\u0000\u0001\u001f'.repeat(10),
-      '\udc00'.repeat(10),
-      { '\u0000\u0001': '\ud800' },
-      'emoji \u{1f600}, CJK 漢字, and é',
-      0,
-      -0,
-      -1.2345678901234567e-308,
-      -0.0000012345678901234567,
-      123456789012345680000,
-      Number.MAX_VALUE,
-      Number.NaN,
-      Number.NEGATIVE_INFINITY,
-      true,
-      false,
-      null,
-      [],
-      {},
-      [undefined, () => 1, null],
-      { omitted: undefined, method: () => 1, 'k"e\ny': [1, { '': '' }] },
-      { date: new Date(0), nested: [[[[]]]], buffer: Buffer.from('ab') },
-    ];
-    for (const value of [...samples, samples, { samples }]) {
-      const actual = Buffer.byteLength(JSON.stringify(value), 'utf8');
-      assert.ok(jsonByteBound(value) >= actual, `${JSON.stringify(value)}: bound under ${actual}`);
-    }
-  });
-
-  it('measures exactly only what the bound cannot clear', (t) => {
-    const escaped = { text: '"'.repeat(1000) };
-    const actual = Buffer.byteLength(JSON.stringify(escaped), 'utf8');
-    const stringify = t.mock.method(JSON, 'stringify');
-    assert.strictEqual(jsonBytesOver({ text: 'x'.repeat(1000) }, 10_000), undefined);
-    assert.strictEqual(stringify.mock.callCount(), 0, 'the bound cleared it unencoded');
-    stringify.mock.restore();
-    assert.ok(jsonByteBound(escaped) > 3000);
-    assert.strictEqual(jsonBytesOver(escaped, 3000), undefined, 'over the bound, under the limit');
-    assert.strictEqual(jsonBytesOver(escaped, actual - 1), actual);
   });
 });

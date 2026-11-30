@@ -34,7 +34,7 @@
 
 每天 03:00（東京）：
 
-1. 上游 filesystem-mcp 有新版 → `git subtree pull` 合進 `mcp/`；有衝突就停下、不發布。
+1. 上游 filesystem-mcp 有新版 → `git subtree pull` 合進 `mcp/`；有衝突就停下、不發布，並開一張 issue（同一版只開一張）列出衝突檔，提醒在 PR 裡手動合併。
 2. Xberg core 有新建置 → 更新 `converter/Dockerfile` 的 digest。
 3. 跑 `mcp/` 的完整測試，建兩個映像，用 `tests/` 把兩者一起跑整合測試。
 4. 全過且有變動才發布兩個映像並推回 `main`。

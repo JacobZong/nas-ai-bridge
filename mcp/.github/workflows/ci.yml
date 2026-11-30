@@ -18,21 +18,31 @@ concurrency:
 
 jobs:
   check:
-    name: Check (${{ matrix.os }})
+    # Every leg keeps its name exactly: the main ruleset and the release gate
+    # require all four `Check (...)` names this expression produces.
+    name: Check (${{ matrix.os }}${{ matrix.node && format(', node {0}', matrix.node) || '' }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     strategy:
-      # One OS failing must not cancel the other: the point is to see both.
+      # One leg failing must not cancel the others: the point is to see all.
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        # '' means the .nvmrc pin. Keep this key: without it the node 24
+        # include below merges into the default Ubuntu leg instead of adding one.
+        node: ['']
+        include:
+          - os: ubuntu-latest
+            node: '24'
     # Mirrors package.json's check script (check:static + test) as separate
     # steps, so one failure does not hide the others. Keep the two in sync.
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version-file: .nvmrc
+          # The pinned major from .nvmrc, unless the leg names another one.
+          node-version: ${{ matrix.node }}
+          node-version-file: ${{ !matrix.node && '.nvmrc' || '' }}
           cache: npm
       - name: Install
         id: install
@@ -51,17 +61,23 @@ jobs:
         run: npx prettier --check .
       - name: Knip
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
-        run: npx knip
+        run: |
+          npx knip
+          npx knip --production --include files,dependencies
       - name: Test
         # dist-smoke boots dist/index.js, so tests need a successful build.
-        if: ${{ !cancelled() && steps.build.outcome == 'success' && matrix.os != 'ubuntu-latest' }}
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && (matrix.os != 'ubuntu-latest' || matrix.node != '') }}
         run: npm test
       - name: Test with coverage floor
         # Ubuntu runs the POSIX-only sandbox branches; the floor lives in
         # package.json test:coverage. Raise it when coverage rises; never lower it
         # without a recorded reason.
-        if: ${{ !cancelled() && steps.build.outcome == 'success' && matrix.os == 'ubuntu-latest' }}
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && matrix.os == 'ubuntu-latest' && matrix.node == '' }}
         run: npm run test:coverage
+      - name: Root-only ownership tests
+        # Two core-fs tests need uid 0 and skip everywhere else; run just those as root.
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && matrix.os == 'ubuntu-latest' && matrix.node == '' }}
+        run: sudo env "PATH=$PATH" node --test --test-timeout=60000 --test-name-pattern="keeps the owner of a file another user owns|keepOwner does not follow a symlink" __tests__/core-fs.test.ts
 
   release-paths:
     name: Release build paths
@@ -86,7 +102,7 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: hashgraph-online/ai-plugin-scanner-action@1fb7eef6f7387abd0512e91ee8f336ac8bf07c95 # v1.2.789
+      - uses: hashgraph-online/ai-plugin-scanner-action@a18c14cfbf6b787db97e6aa4207d5d469a5672a0 # v1.2.815
         with:
           plugin_dir: .
           min_score: 80

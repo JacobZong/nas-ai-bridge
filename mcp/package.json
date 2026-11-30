@@ -1,8 +1,8 @@
 {
   "name": "@j0hanz/filesystem-mcp",
-  "version": "2.9.1",
+  "version": "2.23.0",
   "mcpName": "io.github.j0hanz/filesystem-mcp",
-  "description": "Secure filesystem MCP server for reading, writing, searching, diffing, and patching files.",
+  "description": "Filesystem MCP server for AI assistants. Search, read, edit, and manage local files in directories you choose.",
   "author": "j0hanz",
   "license": "MIT",
   "repository": {
@@ -31,11 +31,13 @@
     "lint:fix": "eslint . --fix",
     "format": "prettier --write .",
     "type-check:test": "tsc -p tsconfig.test.json",
-    "check:static": "npm run build && npm run type-check:test && npm run lint && prettier --check . && knip",
+    "check:static": "npm run build && npm run type-check:test && npm run lint && prettier --check . && knip && knip --production --include files,dependencies",
     "fix": "npm run format && npm run lint:fix && npm run check",
     "check": "npm run check:static && npm run test",
     "test": "node --test --test-timeout=60000",
-    "test:coverage": "node --test --test-timeout=60000 --experimental-test-coverage --test-coverage-include=\"src/**\" --test-coverage-lines=92 --test-coverage-branches=85 --test-coverage-functions=91"
+    "test:coverage": "node --test --test-timeout=60000 --experimental-test-coverage --test-coverage-include=\"src/**\" --test-coverage-lines=92 --test-coverage-branches=85 --test-coverage-functions=91",
+    "test:mutation": "stryker run",
+    "tdqs": "npm run build && npx -y mcp-tdqs@0.2.0 score --command \"node dist/index.js .\" --hosted https://tdqs.dev --server-name filesystem-mcp --format markdown --output tdqs-report.md"
   },
   "keywords": [
     "mcp",
@@ -60,25 +62,29 @@
   "dependencies": {
     "@adguard/re2-wasm": "^1.2.1",
     "@modelcontextprotocol/express": "2.0.2",
-    "@modelcontextprotocol/node": "2.1.1",
-    "@modelcontextprotocol/server": "2.3.1",
+    "@modelcontextprotocol/node": "2.1.2",
+    "@modelcontextprotocol/server": "2.4.0",
     "diff": "^9",
     "express": "^5.3.0",
-    "ignore": "^7.0.12",
+    "ignore": "^7.0.14",
     "zod": "^4.6.7"
   },
   "devDependencies": {
+    "@anthropic-ai/mcpb": "2.1.2",
     "@eslint/js": "^10.0.1",
-    "@modelcontextprotocol/client": "2.3.1",
+    "@modelcontextprotocol/client": "2.4.0",
+    "@stryker-mutator/core": "^10.1.1",
+    "@stryker-mutator/typescript-checker": "^10.1.1",
     "@trivago/prettier-plugin-sort-imports": "^6.0.2",
     "@types/express": "^5.0.6",
     "@types/node": "^24",
+    "@typescript/native": "npm:typescript@^7.0.2",
     "eslint": "^10",
     "eslint-config-prettier": "^10.1.8",
     "knip": "^6",
-    "prettier": "^3.9.10",
-    "typescript": "^6",
-    "typescript-eslint": "^8.71.2"
+    "prettier": "^3.10.1",
+    "typescript": "npm:@typescript/typescript6@~6.0.2",
+    "typescript-eslint": "^8.72.2"
   },
   "engines": {
     "node": ">=24"

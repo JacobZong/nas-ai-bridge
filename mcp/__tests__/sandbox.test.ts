@@ -132,7 +132,10 @@ async function lifecycle(client: Client, root: string, outside: string) {
     assert.equal(tool.inputSchema.type, 'object', `${tool.name} accepts object arguments`);
     assert.equal(tool.annotations?.readOnlyHint, READ_ONLY_NAMES.includes(tool.name));
   }
-  assert.deepEqual(metadata(await call(client, 'list_roots', {})), { roots: [root] });
+  assert.deepEqual(metadata(await call(client, 'list_roots', {})), {
+    roots: [root],
+    readOnlyDirs: [],
+  });
 
   const path = join(root, 'project', 'notes.txt');
   const target = join(root, 'project', 'target.txt');
@@ -170,7 +173,7 @@ async function lifecycle(client: Client, root: string, outside: string) {
   assert.ok(content && 'text' in content);
   assert.equal(content.text, original);
   const range = await call(client, 'read', { path, startLine: 2, endLine: 2 });
-  assert.equal(firstTextBlock(range).text?.split('\n\n// truncated:')[0], 'status: draft');
+  assert.equal(firstTextBlock(range).text?.split('\n\n// more lines from')[0], 'status: draft');
   const continuation =
     metadata<Batch<{ continuation: { tool: string; args: Record<string, unknown> } }>>(range)
       .results[0]?.value?.continuation;
@@ -342,7 +345,10 @@ async function lifecycle(client: Client, root: string, outside: string) {
   }
   await assertBytes(outside, 'synthetic outside sentinel\n');
   await assertBytes(sensitive, 'synthetic sensitive sentinel\n');
-  assert.deepEqual(metadata(await call(client, 'list_roots', {})), { roots: [root] });
+  assert.deepEqual(metadata(await call(client, 'list_roots', {})), {
+    roots: [root],
+    readOnlyDirs: [],
+  });
 }
 
 async function stress(client: Client, root: string) {

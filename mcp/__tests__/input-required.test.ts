@@ -14,6 +14,7 @@ import { describe, it } from 'node:test';
 import { MODERN_PROTOCOL_REVISION } from '../src/core/config.ts';
 import { ErrorCode } from '../src/core/errors.ts';
 import {
+  bindContextOf,
   buildInputRequired,
   describeRefusal,
   pendingRoundTrip,
@@ -21,6 +22,8 @@ import {
   readAcceptedConfirm,
   readAcceptedMultiChoice,
   requestStateCodec,
+  type RoundBind,
+  roundCallerOf,
 } from '../src/core/input-required.ts';
 import { createServer } from '../src/server.ts';
 import {
@@ -32,12 +35,11 @@ import {
   writeTestFile,
 } from './helpers.ts';
 
-/** The two fields `requestStateBinding` reads; everything else is unused. */
-function bindContext(method = 'tools/call', clientId?: string): ServerContext {
-  return {
-    mcpReq: { method },
-    ...(clientId === undefined ? {} : { http: { authInfo: { clientId } } }),
-  } as unknown as ServerContext;
+const ROUND_BIND: RoundBind = { method: 'tools/call' };
+
+/** The codec's view of a request with this method and caller. */
+function bindContext(method = 'tools/call', caller?: string): ServerContext {
+  return bindContextOf({ method, ...(caller === undefined ? {} : { caller }) });
 }
 
 /** The converted `requestedSchema` an embedded elicitation carries, keyed by its one field. */
@@ -65,7 +67,7 @@ describe('input_required multi-round-trip infrastructure', () => {
     { name: 'URL only', capabilities: { elicitation: { url: {} } }, canElicit: false },
   ];
   const hints = {
-    delete: 'Delete the entries inside it individually',
+    delete: 'Nothing in this call was deleted, including its other paths',
     move: 'Delete the destination first',
     copy: 'Pass overwrite=true',
     create: 'Pass overwrite: true',
@@ -78,7 +80,7 @@ describe('input_required multi-round-trip infrastructure', () => {
           {
             requestState: undefined,
             clientCapabilities: mode.capabilities,
-            serverCtx: bindContext(),
+            roundBind: ROUND_BIND,
           },
           {
             op,
@@ -186,9 +188,48 @@ describe('input_required multi-round-trip infrastructure', () => {
     await assert.rejects(() => requestStateCodec.verify(wire, bindContext()));
   });
 
+  it('2f. binds to the user subject when the verifier provides one', async () => {
+    const httpBind = (sub: string | undefined, clientId: string): ServerContext =>
+      ({
+        mcpReq: { method: 'tools/call' },
+        http: { authInfo: { clientId, ...(sub === undefined ? {} : { extra: { sub } }) } },
+      }) as unknown as ServerContext;
+
+    const wire = await requestStateCodec.mint(
+      { op: 'delete', paths: ['/a'] },
+      httpBind('user-a', 'client-1'),
+    );
+    // The subject, not the OAuth client, is who the round belongs to.
+    await requestStateCodec.verify(wire, httpBind('user-a', 'client-2'));
+    await assert.rejects(() => requestStateCodec.verify(wire, httpBind('user-b', 'client-1')));
+  });
+
+  it('2g. roundCallerOf falls back to clientId when no subject was stamped', () => {
+    const auth = (extra?: Record<string, unknown>) =>
+      ({ clientId: 'c', scopes: [], token: 't', ...(extra ? { extra } : {}) }) as never;
+    assert.strictEqual(roundCallerOf(auth()), 'c');
+    assert.strictEqual(roundCallerOf(auth({ sub: '' })), 'c');
+    assert.strictEqual(roundCallerOf(auth({ sub: 'u' })), 'u');
+    assert.strictEqual(roundCallerOf(undefined), undefined);
+  });
+
+  it('2h. seals a round for an hour of think time', async () => {
+    const wire = await requestStateCodec.mint({ op: 'delete', paths: ['/a'] }, bindContext());
+    // Token layout: "v1." + base64url(JSON {p, exp, b}) + "." + base64url(mac).
+    const body = JSON.parse(
+      Buffer.from(wire.slice(3, wire.lastIndexOf('.')), 'base64url').toString('utf8'),
+    ) as { exp: number };
+    const seconds = body.exp - Math.floor(Date.now() / 1000);
+    assert.ok(
+      seconds > 3590 && seconds <= 3600,
+      `exp was ${String(seconds)}s away, expected ~3600`,
+    );
+    await requestStateCodec.verify(wire, bindContext());
+  });
+
   it('3. pendingRoundTrip with no requestState mints a fresh input_required', async () => {
     const result = await pendingRoundTrip(
-      { requestState: undefined, serverCtx: bindContext() },
+      { requestState: undefined, roundBind: ROUND_BIND },
       {
         op: 'delete',
         pending: ['/a'],
@@ -200,42 +241,11 @@ describe('input_required multi-round-trip infrastructure', () => {
     assert.strictEqual(isInputRequiredResult(result), true);
   });
 
-  it('delete identity state survives minting and reissue without adopting retry identities', async () => {
-    const deleteIdentities = [
-      { path: '/x', itemType: 'directory' as const, dev: 1, ino: 2, birthtimeMs: 3 },
-    ];
-    const opts = {
-      op: 'delete' as const,
-      pending: ['/x'],
-      deleteIdentities,
-      buildInputs: () => [{ key: 'confirm_0', message: 'Delete /x?' }],
-    };
-    const first = await pendingRoundTrip({ serverCtx: bindContext() }, opts);
-    assert.ok(first);
-    const original = await requestStateCodec.verify(first.requestState ?? '', bindContext());
-    assert.deepStrictEqual(original.deleteIdentities, deleteIdentities);
-    const second = await pendingRoundTrip(
-      {
-        requestState: () => original,
-        droppedInputResponseKeys: ['confirm_0'],
-        serverCtx: bindContext(),
-      },
-      {
-        ...opts,
-        deleteIdentities: [{ path: '/x', itemType: 'file', dev: 4, ino: 5, birthtimeMs: 6 }],
-      },
-    );
-    assert.ok(second);
-    const reissued = await requestStateCodec.verify(second.requestState ?? '', bindContext());
-    assert.deepStrictEqual(reissued.deleteIdentities, deleteIdentities);
-    assert.strictEqual(reissued.reissued, true);
-  });
-
   it('4. pendingRoundTrip same-op + same paths returns undefined (proceed)', async () => {
     const wire = await requestStateCodec.mint({ op: 'move', paths: ['/x'] }, bindContext());
     const decoded = await requestStateCodec.verify(wire, bindContext());
     const result = await pendingRoundTrip(
-      { requestState: () => decoded, serverCtx: bindContext() },
+      { requestState: () => decoded, roundBind: ROUND_BIND },
       {
         op: 'move',
         pending: ['/x'],
@@ -251,7 +261,7 @@ describe('input_required multi-round-trip infrastructure', () => {
     const decoded = await requestStateCodec.verify(wire, bindContext());
     await assert.rejects(async () => {
       await pendingRoundTrip(
-        { requestState: () => decoded, serverCtx: bindContext() },
+        { requestState: () => decoded, roundBind: ROUND_BIND },
         {
           op: 'move',
           pending: ['/y'],
@@ -269,7 +279,7 @@ describe('input_required multi-round-trip infrastructure', () => {
     const decoded = await requestStateCodec.verify(wire, bindContext());
     await assert.rejects(async () => {
       await pendingRoundTrip(
-        { requestState: () => decoded, serverCtx: bindContext() },
+        { requestState: () => decoded, roundBind: ROUND_BIND },
         {
           op: 'delete',
           pending: ['/x', '/y'],
@@ -284,7 +294,7 @@ describe('input_required multi-round-trip infrastructure', () => {
     const wire = await requestStateCodec.mint({ op: 'grant', paths: ['/x'] }, bindContext());
     const decoded = await requestStateCodec.verify(wire, bindContext());
     const result = await pendingRoundTrip(
-      { requestState: () => decoded, serverCtx: bindContext() },
+      { requestState: () => decoded, roundBind: ROUND_BIND },
       {
         op: 'delete',
         pending: ['/x'],
@@ -306,7 +316,7 @@ describe('input_required multi-round-trip infrastructure', () => {
       {
         requestState: () => decoded,
         droppedInputResponseKeys: ['confirm_0'],
-        serverCtx: bindContext(),
+        roundBind: ROUND_BIND,
       },
       { op: 'delete', pending: ['/x'], buildInputs },
     );
@@ -321,7 +331,7 @@ describe('input_required multi-round-trip infrastructure', () => {
       {
         requestState: () => second,
         droppedInputResponseKeys: ['confirm_0'],
-        serverCtx: bindContext(),
+        roundBind: ROUND_BIND,
       },
       { op: 'delete', pending: ['/x'], buildInputs },
     );
@@ -335,7 +345,7 @@ describe('input_required multi-round-trip infrastructure', () => {
       {
         requestState: () => decoded,
         droppedInputResponseKeys: ['unrelated'],
-        serverCtx: bindContext(),
+        roundBind: ROUND_BIND,
       },
       {
         op: 'delete',
@@ -354,7 +364,7 @@ describe('input_required multi-round-trip infrastructure', () => {
         {
           requestState: () => decoded,
           droppedInputResponseKeys: ['confirm_0'],
-          serverCtx: bindContext(),
+          roundBind: ROUND_BIND,
         },
         {
           op: 'delete',
@@ -370,7 +380,7 @@ describe('input_required multi-round-trip infrastructure', () => {
     const r = await buildInputRequired(
       { op: 'delete', paths: ['/a'] },
       [{ key: 'confirm_0', message: 'Delete /a?' }],
-      bindContext(),
+      ROUND_BIND,
     );
     assert.strictEqual(isInputRequiredResult(r), true);
     assert.ok(r.inputRequests);
@@ -424,7 +434,7 @@ describe('input_required multi-round-trip infrastructure', () => {
           choices: overwriteSkipChoices,
         },
       ],
-      bindContext(),
+      ROUND_BIND,
     );
     assert.strictEqual(isInputRequiredResult(r), true);
     assert.ok(r.inputRequests);
@@ -493,7 +503,7 @@ describe('input_required multi-round-trip infrastructure', () => {
           multi: true,
         },
       ],
-      bindContext(),
+      ROUND_BIND,
     );
     assert.strictEqual(isInputRequiredResult(r), true);
     assert.ok(r.inputRequests);
@@ -556,7 +566,10 @@ describe('describeRefusal', () => {
   it('names each refusal kind', () => {
     const cases: [Record<string, unknown> | undefined, string][] = [
       [{ confirm_0: { action: 'decline' } }, 'declined by the user'],
-      [{ confirm_0: { action: 'cancel' } }, 'dismissed by the user'],
+      [
+        { confirm_0: { action: 'cancel' } },
+        'dismissed by the user; ask again if they still want it',
+      ],
       [{ confirm_0: { action: 'accept', content: {} } }, 'answered without a valid choice'],
       [{}, 'not answered'],
       [undefined, 'not answered'],
@@ -585,7 +598,10 @@ describe('wrapped inputResponses over the modern wire', () => {
     handler: ReturnType<typeof createMcpHandler>,
     id: number,
     params: Record<string, unknown>,
+    caller?: string,
   ): Promise<{ result?: Record<string, unknown>; error?: { message?: string } }> {
+    const authInfo =
+      caller === undefined ? undefined : { token: caller, clientId: caller, scopes: [] };
     const res = await handler.fetch(
       new Request('http://test.local/mcp', {
         method: 'POST',
@@ -602,6 +618,7 @@ describe('wrapped inputResponses over the modern wire', () => {
         },
         body: JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params }),
       }),
+      authInfo ? { authInfo } : undefined,
     );
     const text = await res.text();
     // Tolerate an SSE-framed reply by taking the last `data:` line.
@@ -616,8 +633,44 @@ describe('wrapped inputResponses over the modern wire', () => {
     return JSON.parse(json) as { result?: Record<string, unknown>; error?: { message?: string } };
   }
 
+  it('a round minted under the mapped Round bind verifies under the real request context', async () => {
+    const root = await createTestRoot();
+    const handler = createMcpHandler(
+      async ({ era }) => (await createServer({ cliAllowedDirs: [root] }, { era })).mcp,
+      { legacy: 'reject' },
+    );
+    try {
+      const dir = join(root, 'victim');
+      await writeTestFile(root, 'victim/f.txt', 'x');
+      const args = { paths: [dir], recursive: true };
+      const first = await post(handler, 1, { name: 'delete', arguments: args, _meta: META }, 'k');
+      assert.strictEqual(first.result?.['resultType'], 'input_required');
+      const retry = (id: number, caller: string) =>
+        post(
+          handler,
+          id,
+          {
+            name: 'delete',
+            arguments: args,
+            _meta: META,
+            requestState: first.result?.['requestState'],
+            inputResponses: { confirm_0: { action: 'accept', content: { choice: 'delete' } } },
+          },
+          caller,
+        );
+      assert.ok((await retry(2, 'other')).error, 'another caller must be refused');
+      await access(dir);
+      const same = await retry(3, 'k');
+      assert.strictEqual(same.error, undefined, JSON.stringify(same));
+      await assert.rejects(access(dir), { code: 'ENOENT' });
+    } finally {
+      await handler.close();
+      await cleanupTestRoot(root);
+    }
+  });
+
   for (const missing of ['legacy', 'empty', 'wrong path']) {
-    it(`delete refuses accepted ${missing} identity state even after the original becomes empty`, async () => {
+    it(`delete does not accept ${missing} identity state after the original becomes empty`, async () => {
       const root = await createTestRoot();
       const handler = createMcpHandler(
         async ({ era }) => (await createServer({ cliAllowedDirs: [root] }, { era })).mcp,
@@ -640,10 +693,10 @@ describe('wrapped inputResponses over the modern wire', () => {
             ...(missing === 'legacy'
               ? {}
               : {
-                  deleteIdentities:
+                  identities:
                     missing === 'empty'
                       ? []
-                      : (state.deleteIdentities?.map((identity) => ({
+                      : (state.identities?.map((identity) => ({
                           ...identity,
                           path: join(root, 'other'),
                         })) ?? []),
@@ -659,9 +712,20 @@ describe('wrapped inputResponses over the modern wire', () => {
           requestState,
           inputResponses: { confirm_0: { action: 'accept', content: { choice: 'delete' } } },
         });
-        assert.strictEqual(result.result?.['isError'], true, JSON.stringify(result));
-        assert.match(JSON.stringify(result), /identity/);
-        await access(dir);
+        if (missing === 'legacy') {
+          // A state without identities is no state: the now-empty directory
+          // needs no approval, exactly as on a fresh call.
+          assert.notStrictEqual(result.result?.['isError'], true, JSON.stringify(result));
+          await assert.rejects(access(dir), { code: 'ENOENT' });
+        } else {
+          // The sealed identity does not cover the directory: asked again.
+          assert.strictEqual(
+            result.result?.['resultType'],
+            'input_required',
+            JSON.stringify(result),
+          );
+          await access(dir);
+        }
       } finally {
         await handler.close();
         await cleanupTestRoot(root);
@@ -670,7 +734,7 @@ describe('wrapped inputResponses over the modern wire', () => {
   }
 
   for (const replace of [false, true]) {
-    it(`a reissued delete confirmation ${replace ? 'refuses a replacement' : 'accepts the original identity'}`, async () => {
+    it(`a reissued delete confirmation ${replace ? 'asks again about a replacement' : 'accepts the original identity'}`, async () => {
       const root = await createTestRoot();
       const handler = createMcpHandler(
         async ({ era }) => (await createServer({ cliAllowedDirs: [root] }, { era })).mcp,
@@ -707,9 +771,10 @@ describe('wrapped inputResponses over the modern wire', () => {
           inputResponses: { confirm_0: { action: 'accept', content: { choice: 'delete' } } },
         });
         if (replace) {
-          assert.strictEqual(third.result?.['isError'], true, JSON.stringify(third));
-          assert.match(JSON.stringify(third.result), /identity/);
-          assert.strictEqual(await readFile(join(dir, 'f.txt'), 'utf8'), 'replacement');
+          // The second round was the re-prompt for the replacement, so the
+          // third call's answer covers it.
+          assert.notStrictEqual(third.result?.['isError'], true, JSON.stringify(third));
+          await assert.rejects(access(dir), { code: 'ENOENT' });
           assert.strictEqual(await readFile(join(root, 'original/f.txt'), 'utf8'), 'original');
         } else {
           assert.notStrictEqual(third.result?.['isError'], true, JSON.stringify(third));
@@ -771,7 +836,7 @@ describe('wrapped inputResponses over the modern wire', () => {
         requestState: requestState2,
       });
       assert.notStrictEqual(third.result?.['resultType'], 'input_required');
-      assert.strictEqual(third.result?.['isError'], true, JSON.stringify(third));
+      assert.notStrictEqual(third.result?.['isError'], true, JSON.stringify(third));
       // The refusal wording lives in the per-path failure and may or may not
       // be echoed in the text block; match the whole result.
       assert.match(JSON.stringify(third.result), /wrapped result/);

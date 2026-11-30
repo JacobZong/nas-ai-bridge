@@ -1,21 +1,35 @@
 import type { ContentBlock } from '@modelcontextprotocol/server';
 
-import { Buffer, isUtf8 } from 'node:buffer';
-
 import * as z from 'zod/v4';
 
-import type { StoppedReason } from '../core/concurrency.ts';
-import { processEntriesConcurrently } from '../core/concurrency.ts';
-import { unifiedPatch } from '../core/diff.ts';
-import { ErrorCode, FsError, isFsError, isSkippableErrno, Problem } from '../core/errors.ts';
-import { buildWrittenFileMeta } from '../core/file-uri.ts';
-import { stoppedEarlyLine, truncateProgressPattern, zeroMatchHint } from '../core/fmt.ts';
+import { getMaxTextFileSize } from '../core/config.ts';
+import {
+  type DiffBudget,
+  finishDiff,
+  MAX_DIFF_SIZE,
+  type Patch,
+  patchWithinBudget,
+  settle,
+} from '../core/diff-budget.ts';
+import { ErrorCode, isSkippable, Problem } from '../core/errors.ts';
+import {
+  excludedLine,
+  skippedLine,
+  stoppedEarlyLine,
+  truncateProgressPattern,
+  zeroMatchHint,
+} from '../core/fmt.ts';
 import type { GuardedFileSystem } from '../core/fs.ts';
-import { globEntries } from '../core/glob.ts';
+import { createMatchEngine, type MatchEngine, type ReplaceLimits } from '../core/matcher.ts';
+import { IS_WINDOWS } from '../core/path-utils.ts';
 import type { ResultPaths } from '../core/path.ts';
-import { createTooLargeError, readFileBufferWithLimit } from '../core/read.ts';
+import type { Rewritten } from '../core/rewrite.ts';
+import { rewriteEntry } from '../core/rewrite.ts';
+import type { ExcludedDirs, ScanOutcome, StoppedReason } from '../core/scan.ts';
+import { resolveScanScope, scan, ScanSkip } from '../core/scan.ts';
 import {
   defaultFalseBoolean,
+  ExcludeGlobs,
   IncludeHidden,
   IncludeIgnored,
   mapOptionalPath,
@@ -24,67 +38,58 @@ import {
   OptionalPath,
   SafeGlobPattern,
 } from '../core/schema.ts';
-import type { Regex } from '../core/search.ts';
-import {
-  compileRegex,
-  createYielder,
-  execMatches,
-  freeRegex,
-  RE2_MAX_INPUT_BYTES,
-  resolveSearchScope,
-} from '../core/search.ts';
-import {
-  DEFAULT_SEARCH_RESULTS,
-  escapeRegExp,
-  getMaxTextFileSize,
-  MAX_SEARCH_RESULTS,
-  PARALLEL_CONCURRENCY,
-} from '../core/util.ts';
-import { type BatchResult, isTotalFailure } from './batch.ts';
+import { DEFAULT_SEARCH_RESULTS, MAX_SEARCH_RESULTS, PARALLEL_CONCURRENCY } from '../core/util.ts';
+import { type BatchResult, failureLines, isTotalFailure } from './batch.ts';
 import { defineTool, type ToolCtx } from './define.ts';
 
 const SearchAndReplaceInputSchema = z.strictObject({
   path: OptionalPath.describe(
-    'File to rewrite, or directory to rewrite under. Omitting it targets the ENTIRE first allowed root — ' +
-      'scope it deliberately, and pair a wide scope with dryRun=true first',
+    'File or directory to rewrite. A named file ignores pattern, hidden, and gitignore filters, and fails if binary or too large. Omitted, it targets the ENTIRE single root (required with several roots); try a wide scope with dryRun=true first',
   ),
   pattern: SafeGlobPattern.optional().describe(
-    'Glob to restrict replacements to specific file types (e.g. **/*.ts); default: all text files',
+    'Glob limiting which files under a directory path are rewritten (e.g. **/*.ts). Without /, it matches file names at any depth. Ignored when path names a file',
   ),
   searchPattern: nonBlankString('searchPattern')
     .max(10000)
     .describe(
-      'Exact literal text or RE2 regex pattern to search for. When isRegex=true, uses RE2 syntax (no lookahead, lookbehind, or backreferences are supported). Cannot be empty or whitespace-only.',
+      'Literal text or RE2 regex to find; can span lines. With isRegex=true, ^ and $ match per line (\\A and \\z for the whole file); no lookaround or backreferences. All-CRLF files match as LF: write \\n.',
     ),
   replacement: z
     .string()
     .max(10000)
-    .describe(
-      'Replacement text. Use capture group references ($1, $2, etc.) when isRegex=true. Use an empty string to delete all matches.',
-    )
+    .describe('Replacement text. An empty string deletes matches.')
     .meta({ examples: ['$1_renamed', '', 'TODO: fix'] }),
-  isRegex: defaultFalseBoolean('Treat searchPattern as a RE2 regex (default: literal text match)'),
-  includeHidden: IncludeHidden,
-  includeIgnored: IncludeIgnored,
-  caseSensitive: defaultFalseBoolean('Enable case-sensitive matching (default: case-insensitive)'),
-  wholeWord: defaultFalseBoolean('Match whole words only (word boundary anchoring)'),
-  dryRun: defaultFalseBoolean(
-    'Preview replacements without writing to disk (default: false = apply changes)',
+  isRegex: defaultFalseBoolean(
+    'Treat searchPattern as an RE2 regex and expand $1, $<name>, and $& in replacement (default: literal text match)',
   ),
-  returnDiff: defaultFalseBoolean('Include a unified diff of all changes in the response'),
-  maxResults: z
+  includeHidden: IncludeHidden,
+  exclude: ExcludeGlobs,
+  includeIgnored: IncludeIgnored,
+  caseSensitive: z
+    .boolean()
+    .default(true)
+    .describe('Match case exactly. Unlike search_text, defaults to true.'),
+  wholeWord: defaultFalseBoolean('Match whole words only'),
+  dryRun: defaultFalseBoolean(
+    'Preview without writing. Always returns the diff, never an undo id.',
+  ),
+  returnDiff: defaultFalseBoolean('Include the unified diff in a live run. Cut at 20 KB.'),
+  maxMatches: z
     .uint32()
     .min(1)
     .max(MAX_SEARCH_RESULTS)
     .optional()
-    .default(DEFAULT_SEARCH_RESULTS)
-    .describe('Maximum total match count across all files before stopping'),
+    .describe(
+      `Maximum matches replaced across all files (default: ${String(DEFAULT_SEARCH_RESULTS)}). Setting it makes the scan sequential and exact.`,
+    ),
   maxFiles: z
     .uint32()
     .min(1)
     .max(MAX_SEARCH_RESULTS)
     .optional()
-    .describe('Maximum number of files to process'),
+    .describe(
+      'Stops after this many files scanned, counting files with no match; reports stoppedReason=maxFiles (default: no limit)',
+    ),
   maxDepth: MaxDepth,
 });
 
@@ -94,6 +99,9 @@ type SearchAndReplaceOutput = BatchResult<{ matches: number }> & {
   totalMatches: number;
   filesScanned: number;
   skippedBinary?: number;
+  skippedTooLarge?: number;
+  skippedInaccessible?: number;
+  excludedDirs?: ExcludedDirs;
   resultsTruncated?: boolean;
   diff?: string;
   diffTruncated?: boolean;
@@ -103,303 +111,161 @@ type SearchAndReplaceOutput = BatchResult<{ matches: number }> & {
 const MAX_FAILURES = 20;
 const REPLACE_CONCURRENCY = Math.min(PARALLEL_CONCURRENCY, 8);
 const MAX_CHANGED_FILES = 100;
-const MAX_DIFF_SIZE = 20 * 1024; // 20KB limit for diff output
-const DIFF_APPEND_BUFFER = 1024;
 
 interface Failure {
+  index: number;
   path: string;
   error: Problem;
 }
 
-/** Counts every failure; keeps the first MAX_FAILURES of them for the result. */
-function recordFailure(summary: ReplaceSummary, entryPath: string, error: unknown): void {
-  summary.failedFiles++;
-  if (summary.failures.length >= MAX_FAILURES) return;
-  summary.failures.push({
-    path: summary.paths.show(entryPath),
-    error: Problem.fromUnknown(error, ErrorCode.UNKNOWN, entryPath),
-  });
+interface FailureRow {
+  index: number;
+  path: string;
+  error: unknown;
 }
 
-function recordChangedFile(summary: ReplaceSummary, plan: ReplacementPlan, filePath: string): void {
+/** Keeps the MAX_FAILURES failures first in walk order, sorted by index. */
+function keepFailure(rows: FailureRow[], row: FailureRow): void {
+  if (rows.length === MAX_FAILURES && (rows[MAX_FAILURES - 1]?.index ?? Infinity) < row.index) {
+    return;
+  }
+  rows.push(row);
+  rows.sort((a, b) => a.index - b.index);
+  if (rows.length > MAX_FAILURES) rows.pop();
+}
+
+/**
+ * A path as the roster shows it. A comma would read as two paths, and a quote
+ * or a control character renders badly, so those names go by their JSON
+ * spelling; every other name stays as written.
+ */
+const rosterName = (path: string): string =>
+  // eslint-disable-next-line no-control-regex -- a control character is exactly what gets quoted
+  path === '' || /["\r\n,\u0000-\u001f]/u.test(path) ? JSON.stringify(path) : path;
+
+/** Up to five changed paths, then a count of the rest, for the summary lines. */
+function changedPathList(results: SearchAndReplaceOutput['results'], total: number): string {
+  const shown = results
+    .filter((x) => !('error' in x))
+    .slice(0, 5)
+    .map((x) => rosterName(x.path))
+    .join(', ');
+  return total > 5 ? `${shown}, and ${String(total - 5)} more` : shown;
+}
+
+function recordChangedFile(
+  summary: ReplaceSummary,
+  index: number,
+  filePath: string,
+  matches: number,
+): void {
   const relativePath = summary.paths.show(filePath);
-  // The first changed file is the one the resource_link points at; keep what
-  // was written so the link needs no read-back.
-  summary.primary ??= { path: filePath, content: plan.updatedContent };
   if (summary.changedFiles.length < MAX_CHANGED_FILES) {
-    summary.changedFiles.push({ path: relativePath, matches: plan.matchCount });
+    summary.changedFiles.push({ index, path: relativePath, matches });
     return;
   }
   summary.changedFilesTruncated = true;
-}
-
-interface ReplacementMatcher {
-  /** Yields periodically and throws on abort: a partial splice must never be written. */
-  replace(
-    content: string,
-    replacement: string,
-    signal: AbortSignal | undefined,
-  ): Promise<{ content: string; matchCount: number }>;
-  testBuffer(buffer: Buffer): boolean;
-  /** Releases any compiled pattern this matcher owns. Idempotent. */
-  dispose(): void;
-}
-
-const DOLLAR_TOKEN = /\$(\$|&|`|'|<([^>]*)>|\d{1,2})/g;
-
-/**
- * Expand `$`-substitutions in a replacement template the way `RegExp` does.
- *
- * We cannot hand the template to RE2's own string replacer: it throws
- * `Invalid replacement string` on any `$` not followed by a substitution it
- * recognises (so a replacement of `$100` or a trailing `$` fails outright,
- * where `RegExp` inserts the `$` literally), and it renders an out-of-range
- * `$5` as `$4`. The matcher splices matches itself, so this is the single owner
- * of the syntax.
- */
-function expandDollarTokens(
-  template: string,
-  match: string,
-  groups: (string | undefined)[],
-  offset: number,
-  input: string,
-  named: Record<string, string> | undefined,
-): string {
-  return template.replace(DOLLAR_TOKEN, (token: string, kind: string, name?: string) => {
-    if (kind === '$') return '$';
-    if (kind === '&') return match;
-    if (kind === '`') return input.slice(0, offset);
-    if (kind === "'") return input.slice(offset + match.length);
-    if (name !== undefined) {
-      if (named && Object.hasOwn(named, name)) return named[name] ?? '';
-      return token;
-    }
-    // `$12` prefers group 12, then falls back to group 1 followed by a literal
-    // `2`, and stays literal when neither exists — RegExp's own precedence.
-    const two = Number.parseInt(kind, 10);
-    if (kind.length === 2 && two >= 1 && two <= groups.length) return groups[two - 1] ?? '';
-    const one = Number.parseInt(kind.slice(0, 1), 10);
-    if (one >= 1 && one <= groups.length) {
-      return (groups[one - 1] ?? '') + (kind.length === 2 ? kind.slice(1) : '');
-    }
-    return token;
-  });
-}
-
-function createRegexReplacementMatcher(
-  regex: Regex,
-  expandReplacement: boolean,
-): ReplacementMatcher {
-  return {
-    testBuffer(buffer: Buffer): boolean {
-      if (buffer.length > RE2_MAX_INPUT_BYTES) {
-        throw new FsError(
-          ErrorCode.TOO_LARGE,
-          `File too large for a regex replace (${String(buffer.length)} > ${String(RE2_MAX_INPUT_BYTES)} bytes). Regex mode is used for isRegex, wholeWord, or the default caseSensitive: false; pass caseSensitive: true with a literal searchPattern, or split the file.`,
-        );
-      }
-      // The regex is global and shared across every file in the batch, so a
-      // previous file's match would otherwise start this scan mid-string.
-      regex.lastIndex = 0;
-      return regex.test(buffer.toString('utf-8'));
-    },
-    async replace(content, replacement, signal) {
-      // Splicing by hand rather than through `String.replace(regex, …)`: RE2's
-      // own replacer indexes the JS string with the code-point offsets it
-      // reports, which lands the replacement short by one per astral character
-      // (most emoji) earlier in the file. execMatches reports UTF-16 offsets.
-      let matchCount = 0;
-      let updated = '';
-      let cursor = 0;
-      const tick = createYielder(signal);
-      for (const match of execMatches(regex, content)) {
-        matchCount++;
-        // Only isRegex=true opts into $1/$& substitution. A literal search
-        // reaches this matcher too (case-insensitive and wholeWord both need a
-        // regex), and there the replacement must be inserted verbatim.
-        updated +=
-          content.slice(cursor, match.start) +
-          (expandReplacement
-            ? expandDollarTokens(
-                replacement,
-                match.text,
-                match.groups,
-                match.start,
-                content,
-                match.named,
-              )
-            : replacement);
-        cursor = match.end;
-        if (await tick()) signal?.throwIfAborted();
-      }
-      return { content: updated + content.slice(cursor), matchCount };
-    },
-    dispose(): void {
-      freeRegex(regex);
-    },
-  };
-}
-
-function createCaseSensitiveLiteralMatcher(searchPattern: string): ReplacementMatcher {
-  const searchBuffer = Buffer.from(searchPattern, 'utf8');
-
-  return {
-    testBuffer(buffer: Buffer): boolean {
-      return buffer.indexOf(searchBuffer) !== -1;
-    },
-    // One native O(n) pass; nothing to yield for.
-    replace(content, replacement) {
-      let matchCount = 0;
-      const updated = content.replaceAll(searchPattern, () => {
-        matchCount++;
-        return replacement;
-      });
-      return Promise.resolve({ content: updated, matchCount });
-    },
-    dispose(): void {
-      // no compiled pattern to release
-    },
-  };
 }
 
 type SearchAndReplaceArgs = z.infer<typeof SearchAndReplaceInputSchema>;
 
 interface ReplaceContext {
   dryRun: boolean;
-  returnDiff: boolean;
   replacement: string;
-  matcher: ReplacementMatcher;
-  maxFileSize: number;
+  engine: MatchEngine;
+  /** isRegex: the replacement's $1, $& and $<name> are expanded. */
+  expand: boolean;
   signal: AbortSignal | undefined;
-  summary: ReplaceSummary;
   fs: GuardedFileSystem;
+  transport: 'stdio' | 'http' | undefined;
   singleFile: boolean;
+  maxBytes: number;
+  /** Matches still replaceable under an explicit cap; Infinity without one. Walked sequentially, so no lock. */
+  remaining: number;
+  /** A file had a match left unreplaced because the cap ran out. */
+  cut: boolean;
+  /** Exact `dev:ino` (bigint) of each multi-link file already claimed this run: a later name for it is skipped. */
+  linked: Set<string>;
 }
 
-interface ReplacementPlan {
-  matchCount: number;
-  originalContent: string;
-  updatedContent: string;
-}
+type EntryOutcome =
+  | ({ kind: 'changed'; path: string; matches: number } & Patch)
+  | { kind: 'failed'; path: string; error: unknown };
 
-async function processEntry(entryPath: string, ctx: ReplaceContext): Promise<void> {
-  const { dryRun, returnDiff, signal, summary } = ctx;
-  // Discovery/read failures on a walked file are skipped silently; a failed
-  // write is the caller's edit not landing, so it is always reported.
+/** What scan holds until the walk ends: a failure's error never reaches it. */
+type ScannedOutcome = Exclude<EntryOutcome, { kind: 'failed' }> & { index: number };
+
+/** `onChanged` receives the rewrite, whose contents the outcome does not carry, and says if its diff was refused. */
+async function processEntry(
+  entryPath: string,
+  ctx: ReplaceContext,
+  onChanged: (done: Rewritten<number>) => Promise<Patch>,
+): Promise<EntryOutcome | ScanSkip | undefined> {
+  const { dryRun, signal, engine, replacement, expand } = ctx;
+  // Discovery/read failures on a walked file are counted as inaccessible; a
+  // failed write is the caller's edit not landing, so it is always reported.
   const write = { started: false };
 
   try {
-    // Lock the read→write per file so a concurrent writer is not lost; a dry
-    // run never writes and skips the lock.
-    const plan = dryRun
-      ? await readReplacementPlan(entryPath, ctx)
-      : await ctx.fs.lockForWrite(entryPath, async () => {
-          const planned = await readReplacementPlan(entryPath, ctx);
-          if (planned) {
-            write.started = true;
-            await ctx.fs.writeFile(entryPath, planned.updatedContent, { signal });
-          }
-          return planned;
+    // The Rewrite locks the read→write per file so a concurrent writer is not
+    // lost; a dry run never writes and skips the lock.
+    const done = await rewriteEntry(
+      { fs: ctx.fs, path: entryPath, dryRun, signal, transport: ctx.transport },
+      async (bytes, stats, open) => {
+        // Hard links share one inode, so a write through one name is seen by every
+        // other name: a second name would transform the same bytes again.
+        if (stats.nlink > 1) {
+          // Exact (bigint): as a number an NTFS file id loses its low bits, and two files would read as one.
+          const exact = (await ctx.fs.lstatExact(entryPath)).stats;
+          const id = `${String(exact.dev)}:${String(exact.ino)}`;
+          if (ctx.linked.has(id)) return undefined;
+          ctx.linked.add(id);
+        }
+        if (!engine.mayMatch(bytes)) return undefined;
+        const view = open();
+        const limits: ReplaceLimits = {
+          maxMatches: ctx.remaining,
+          maxBytes: ctx.maxBytes,
+          path: entryPath,
+        };
+        const { content, matchCount, more } = await engine.replace(view, replacement, {
+          expand,
+          ...(signal ? { signal } : {}),
+          limits,
         });
-    if (!plan) {
-      return;
-    }
+        // An exhausted budget leaves matches unreplaced with nothing to replace, so the cut is marked here.
+        if (matchCount === 0) {
+          if (more) ctx.cut = true;
+          return undefined;
+        }
+        // Spent before the write: a failed write still uses its share, so the cap is never exceeded.
+        ctx.remaining -= matchCount;
+        if (more) ctx.cut = true;
+        // The write is the Rewrite's next step: from here a failure is the
+        // caller's edit not landing.
+        write.started = true;
+        return { content, result: matchCount, write: true };
+      },
+    );
+    if (done === undefined) return undefined;
+    // Only bytes that decode to UTF-8 losslessly survive the string round trip,
+    // so an undecodable file is skipped as a binary one is.
+    if (done instanceof ScanSkip) return done;
 
-    // Bookkeep only after the write succeeds (or in dryRun, where there is no
+    // Reached only after the write succeeds (or in dryRun, where there is no
     // write): a failed write must not count the file as changed.
-    summary.totalMatches += plan.matchCount;
-    summary.filesChanged++;
-
-    recordChangedFile(summary, plan, entryPath);
-
-    maybeAppendPatchDiff(summary, {
-      filePath: entryPath,
-      originalContent: plan.originalContent,
-      updatedContent: plan.updatedContent,
-      includeDiff: dryRun || returnDiff,
-    });
+    return { kind: 'changed', path: entryPath, matches: done.result, ...(await onChanged(done)) };
   } catch (error) {
-    // A timeout/cancel aborts the whole scan, not just this file: don't record
-    // it as a per-file failure. processEntriesConcurrently reports the run as
-    // stoppedReason 'timeout' instead.
-    if (signal?.aborted) return;
-    if (
-      !ctx.singleFile &&
-      !write.started &&
-      ((isFsError(error) &&
-        (error.code === ErrorCode.ACCESS_DENIED ||
-          error.code === ErrorCode.NOT_FOUND ||
-          error.code === ErrorCode.SYMLINK_NOT_ALLOWED)) ||
-        isSkippableErrno(error))
-    ) {
-      summary.processedFiles--;
-      return;
+    // A timeout/cancel aborts the whole scan, not just this file: scan reports
+    // the run as stoppedReason 'timeout' and counts nothing for it.
+    if (signal?.aborted) throw error;
+    // Rethrown, scan counts the walked file as inaccessible. A named file's
+    // failure is the whole request, so it stays a failure row.
+    if (!ctx.singleFile && !write.started && isSkippable(error)) {
+      throw error;
     }
-    recordFailure(summary, entryPath, error);
+    return { kind: 'failed', path: entryPath, error };
   }
-}
-
-async function readReplacementPlan(
-  validPath: string,
-  ctx: ReplaceContext,
-): Promise<ReplacementPlan | undefined> {
-  const { matcher, replacement, maxFileSize, signal } = ctx;
-  await using fileHandle = await ctx.fs.open(validPath);
-  const stats = await fileHandle.stat();
-  if (stats.size > maxFileSize) {
-    throw createTooLargeError(stats.size, maxFileSize, validPath);
-  }
-
-  const buffer = await readFileBufferWithLimit(fileHandle, maxFileSize, validPath, signal);
-  if (!matcher.testBuffer(buffer)) return undefined;
-  // Only bytes that decode to UTF-8 losslessly survive the string round trip;
-  // anything else would be written back with U+FFFD in place of every bad byte.
-  // NUL is valid UTF-8 but marks a binary file, as it does for `read`.
-  if (!isUtf8(buffer) || buffer.includes(0)) {
-    if (ctx.singleFile) {
-      throw new FsError(ErrorCode.INVALID_INPUT, 'Binary or non-UTF-8 file detected.', validPath);
-    }
-    ctx.summary.skippedBinary++;
-    return undefined;
-  }
-
-  const originalContent = buffer.toString('utf-8');
-  const { content: updatedContent, matchCount } = await matcher.replace(
-    originalContent,
-    replacement,
-    signal,
-  );
-  return matchCount === 0 ? undefined : { matchCount, originalContent, updatedContent };
-}
-
-function maybeAppendPatchDiff(
-  summary: ReplaceSummary,
-  params: {
-    filePath: string;
-    originalContent: string;
-    updatedContent: string;
-    includeDiff: boolean;
-  },
-): void {
-  if (!params.includeDiff) return;
-
-  // Budget first: a full budget must not pay for a diff it will discard, and a
-  // diff past its deadline counts as truncated output, not a failed file.
-  if (summary.diff.length >= MAX_DIFF_SIZE) {
-    summary.diffTruncated = true;
-    return;
-  }
-  const header = summary.paths.show(params.filePath);
-  const patch = unifiedPatch(header, params.originalContent, params.updatedContent);
-  if (patch === undefined) {
-    summary.diffTruncated = true;
-    return;
-  }
-  if (summary.diff.length + patch.length <= MAX_DIFF_SIZE + DIFF_APPEND_BUFFER) {
-    summary.diff += patch;
-    return;
-  }
-  summary.diffTruncated = true;
 }
 
 interface ReplaceSummary {
@@ -408,16 +274,11 @@ interface ReplaceSummary {
   totalMatches: number;
   filesChanged: number;
   failedFiles: number;
-  processedFiles: number;
-  skippedBinary: number;
   failures: Failure[];
-  changedFiles: { path: string; matches: number }[];
+  changedFiles: { index: number; path: string; matches: number }[];
   changedFilesTruncated: boolean;
-  /** First file changed, as written. */
-  primary?: { path: string; content: string };
   diff: string;
   diffTruncated: boolean;
-  stoppedReason?: StoppedReason;
 }
 
 function createReplaceSummary(paths: ResultPaths): ReplaceSummary {
@@ -426,8 +287,6 @@ function createReplaceSummary(paths: ResultPaths): ReplaceSummary {
     totalMatches: 0,
     filesChanged: 0,
     failedFiles: 0,
-    processedFiles: 0,
-    skippedBinary: 0,
     failures: [],
     changedFiles: [],
     changedFilesTruncated: false,
@@ -436,31 +295,26 @@ function createReplaceSummary(paths: ResultPaths): ReplaceSummary {
   };
 }
 
-function buildSearchPattern(args: SearchAndReplaceArgs): string {
-  if (args.isRegex) {
-    return args.wholeWord ? `\\b(?:${args.searchPattern})\\b` : args.searchPattern;
-  }
-  const escaped = escapeRegExp(args.searchPattern);
-  return args.wholeWord ? `\\b(?:${escaped})\\b` : escaped;
-}
-
-function createReplacementMatcher(args: SearchAndReplaceArgs): ReplacementMatcher {
-  // Use regex when isRegex, wholeWord, or case-insensitive (all require RE2)
-  if (args.isRegex || args.wholeWord || !args.caseSensitive) {
-    const regex = compileRegex(buildSearchPattern(args), { caseSensitive: args.caseSensitive });
-    return createRegexReplacementMatcher(regex, args.isRegex);
-  }
-  return createCaseSensitiveLiteralMatcher(args.searchPattern);
-}
-
 function buildSearchAndReplaceStructuredResult(
   summary: ReplaceSummary,
+  outcome: ScanOutcome<ScannedOutcome>,
   args: SearchAndReplaceArgs,
+  cut: boolean,
 ): SearchAndReplaceOutput {
+  // A cut inside a file stops the run even when the scan itself did not reach its cap.
+  const stop = outcome.stoppedReason ?? (cut ? 'maxMatches' : undefined);
   const results = [
-    ...summary.changedFiles.map((f) => ({ path: f.path, value: { matches: f.matches } })),
-    ...summary.failures.map((f) => ({ path: f.path, error: f.error })),
-  ];
+    ...summary.changedFiles.map((f) => ({
+      index: f.index,
+      result: { path: f.path, value: { matches: f.matches } },
+    })),
+    ...summary.failures.map((f) => ({
+      index: f.index,
+      result: { path: f.path, error: f.error },
+    })),
+  ]
+    .sort((a, b) => a.index - b.index)
+    .map(({ result }) => result);
   return {
     root: summary.paths.root,
     results,
@@ -472,8 +326,11 @@ function buildSearchAndReplaceStructuredResult(
       failed: summary.failedFiles,
     },
     totalMatches: summary.totalMatches,
-    filesScanned: summary.processedFiles,
-    ...(summary.skippedBinary ? { skippedBinary: summary.skippedBinary } : {}),
+    filesScanned: outcome.scanned,
+    ...(outcome.skippedBinary ? { skippedBinary: outcome.skippedBinary } : {}),
+    ...(outcome.skippedTooLarge ? { skippedTooLarge: outcome.skippedTooLarge } : {}),
+    ...(outcome.skippedInaccessible ? { skippedInaccessible: outcome.skippedInaccessible } : {}),
+    ...(outcome.excludedDirs ? { excludedDirs: outcome.excludedDirs } : {}),
     // Failures are capped at MAX_FAILURES independently of the changed-file
     // cap, so either cap can leave `results` shorter than `summary.total`.
     ...(summary.changedFilesTruncated || summary.failures.length < summary.failedFiles
@@ -481,9 +338,12 @@ function buildSearchAndReplaceStructuredResult(
       : {}),
     ...((args.dryRun || args.returnDiff) && summary.diff ? { diff: summary.diff } : {}),
     ...(summary.diffTruncated ? { diffTruncated: true } : {}),
-    ...(summary.stoppedReason ? { stoppedReason: summary.stoppedReason } : {}),
+    ...(stop ? { stoppedReason: stop } : {}),
   };
 }
+
+/** A backslash makes the diff package C-quote the name; Windows accepts `/`, and on POSIX it is part of a name. */
+const diffHeader = (path: string): string => (IS_WINDOWS ? path.replaceAll('\\', '/') : path);
 
 async function handleSearchAndReplace(
   args: SearchAndReplaceArgs,
@@ -492,77 +352,121 @@ async function handleSearchAndReplace(
   structured: SearchAndReplaceOutput;
   link?: ContentBlock;
 }> {
-  const maxFileSize = getMaxTextFileSize();
-  const { basePath: root, explicitFile: singleFile } = await resolveSearchScope(args.path, ctx.fs);
-  const effectivePattern = args.pattern ?? '**/*';
-  const ceiling = ctx.fs.pathGuard.allowedRootContaining(root);
+  // No signal: a deadline that already fired still yields a timeout result.
+  const scope = await resolveScanScope(args.path, ctx.fs, { allowFile: true });
 
-  // An explicit single-file target bypasses baseNameMatch/exclude/hidden/
-  // gitignore filtering — it should always be processed as the one file named.
-  const entries: AsyncIterable<{ path: string }> | Iterable<{ path: string }> = singleFile
-    ? [{ path: singleFile }]
-    : globEntries({
-        cwd: root,
-        pattern: effectivePattern,
-        includeHidden: args.includeHidden,
-        skipIgnored: !args.includeIgnored,
-        pathGuard: ctx.fs.pathGuard,
-        ...(ceiling !== undefined ? { ignoreCeiling: ceiling } : {}),
-        signal: ctx.signal,
-        baseNameMatch: true,
-        onlyFiles: true,
-        suppressErrors: true,
-        ...(args.maxDepth !== undefined ? { maxDepth: args.maxDepth } : {}),
-      });
-
-  // Relative to the root, not to the walked directory: `a.ts` from a run over
-  // `src` would name `<root>/a.ts` when passed back.
-  const summary = createReplaceSummary(ctx.fs.pathGuard.resultPaths(root));
-
-  // The matcher may own a compiled RE2 pattern, whose wasm memory re2-wasm
+  // The engine may own a compiled RE2 pattern, whose wasm memory re2-wasm
   // never reclaims on its own. Nothing past the scan touches it, so free it the
   // moment the scan is done — success, failure, or abort alike.
-  const matcher = createReplacementMatcher(args);
-  let stoppedReason: StoppedReason | undefined;
+  const engine = createMatchEngine(args.searchPattern, args);
   try {
-    const context: ReplaceContext = {
-      dryRun: args.dryRun,
-      returnDiff: args.returnDiff,
-      replacement: args.replacement,
-      matcher,
-      maxFileSize,
-      signal: ctx.signal,
-      summary,
-      fs: ctx.fs,
-      singleFile: singleFile !== undefined,
-    };
-
-    stoppedReason = await processEntriesConcurrently(entries, {
-      signal: ctx.signal,
-      concurrency: REPLACE_CONCURRENCY,
-      ...(args.maxFiles !== undefined ? { maxEntries: args.maxFiles } : {}),
-      shouldStop: () => summary.totalMatches >= args.maxResults,
-      onEntry: () => {
-        summary.processedFiles++;
-        ctx.onProgress({ current: summary.processedFiles });
-      },
-      onError: (entryPath, err) => {
-        recordFailure(summary, entryPath, err);
-      },
-      runEntry: (entryPath) => processEntry(entryPath, context),
-    });
-  } finally {
-    matcher.dispose();
+    // An invalid regex fails the request even when no file is read.
+    engine.compile();
+  } catch (error) {
+    engine.dispose();
+    throw error;
   }
-  if (stoppedReason !== undefined) summary.stoppedReason = stoppedReason;
-  // A single file that aborts mid-scan throws inside processEntry (caught and
-  // swallowed as a timeout) and leaves the dispatch loop with no more entries,
-  // so processEntriesConcurrently returns undefined; surface the timeout here so
-  // the result is not reported as a clean "0 matches". search_text's engine
-  // checks the signal directly, so only replace needs this fallback.
-  else if (ctx.signal.aborted) summary.stoppedReason = 'timeout';
+  // The first changed file in walk order is the one the resource_link points
+  // at; keep its report so the link needs no read-back.
+  let primary: { index: number; report: Rewritten<number>['report'] } | undefined;
+  // Relative to the root, not to the walked directory: `a.ts` from a run over
+  // `src` would name `<root>/a.ts` when passed back.
+  const paths = ctx.fs.pathGuard.resultPaths(scope.root);
+  const includeDiff = args.dryRun || args.returnDiff;
+  const budget: DiffBudget = {
+    stored: new Map(),
+    settled: new Set(),
+    prefix: 0,
+    folded: '',
+    truncated: false,
+  };
+  // Failures stay here, not in scan's results: only MAX_FAILURES rows are ever held.
+  const failureRows: FailureRow[] = [];
+  let failedFiles = 0;
+  // An explicit cap is a strict bound, so its matches are claimed one file at a time, in walk order.
+  const explicitCap = args.maxMatches;
+  const context: ReplaceContext = {
+    dryRun: args.dryRun,
+    replacement: args.replacement,
+    engine,
+    expand: args.isRegex,
+    signal: ctx.signal,
+    fs: ctx.fs,
+    transport: ctx.transport,
+    singleFile: scope.explicitFile !== undefined,
+    maxBytes: getMaxTextFileSize(),
+    remaining: explicitCap ?? Infinity,
+    cut: false,
+    linked: new Set(),
+  };
+  let outcome: ScanOutcome<ScannedOutcome>;
+  try {
+    // An explicit single-file target bypasses baseNameMatch/exclude/hidden/
+    // gitignore filtering — it is always processed as the one file named.
+    outcome = await scan<ScannedOutcome>(
+      scope,
+      {
+        pathGuard: ctx.fs.pathGuard,
+        tool: 'replace_text',
+        pattern: args.pattern ?? '**/*',
+        baseNameMatch: true,
+        includeHidden: args.includeHidden,
+        ...(args.exclude !== undefined ? { exclude: args.exclude } : {}),
+        includeIgnored: args.includeIgnored,
+        onlyFiles: true,
+        ...(args.maxDepth !== undefined ? { maxDepth: args.maxDepth } : {}),
+        concurrency: explicitCap !== undefined ? 1 : REPLACE_CONCURRENCY,
+        cap: explicitCap ?? DEFAULT_SEARCH_RESULTS,
+        capReason: 'maxMatches',
+        weigh: (o) => o.matches,
+        ...(args.maxFiles !== undefined ? { maxEntries: args.maxFiles } : {}),
+        // Bounds the patches held above an unsettled prefix.
+        ...(includeDiff ? { window: 2 * REPLACE_CONCURRENCY } : {}),
+        signal: ctx.signal,
+        onScanned: (n) => {
+          ctx.onProgress({ current: n });
+        },
+        onSettled: (index) => {
+          settle(budget, index);
+        },
+      },
+      async (entry) => {
+        const o = await processEntry(entry.path, context, async (done) => {
+          if (primary === undefined || entry.index < primary.index) {
+            primary = { index: entry.index, report: done.report };
+          }
+          return includeDiff
+            ? patchWithinBudget(budget, entry.index, diffHeader(paths.show(entry.path)), done)
+            : {};
+        });
+        if (o === undefined || o instanceof ScanSkip) return o;
+        if (o.kind !== 'failed') return { ...o, index: entry.index };
+        failedFiles++;
+        keepFailure(failureRows, { index: entry.index, path: o.path, error: o.error });
+        return undefined;
+      },
+    );
+  } finally {
+    engine.dispose();
+  }
+  ctx.onProgress({ current: outcome.scanned });
 
-  ctx.onProgress({ current: summary.processedFiles });
+  finishDiff(budget);
+  const summary = createReplaceSummary(paths);
+  summary.diff = budget.folded;
+  summary.diffTruncated = budget.truncated;
+  summary.failedFiles = failedFiles;
+  summary.failures = failureRows.map((f) => ({
+    index: f.index,
+    path: paths.show(f.path),
+    error: Problem.fromUnknown(f.error, ErrorCode.UNKNOWN, f.path),
+  }));
+  for (const o of outcome.results) {
+    summary.totalMatches += o.matches;
+    summary.filesChanged++;
+    recordChangedFile(summary, o.index, o.path, o.matches);
+    if (o.diffTruncated) summary.diffTruncated = true;
+  }
 
   if (!args.dryRun && summary.totalMatches > 0) {
     ctx.log(
@@ -572,27 +476,10 @@ async function handleSearchAndReplace(
     );
   }
 
-  const structured = buildSearchAndReplaceStructuredResult(summary, args);
+  const structured = buildSearchAndReplaceStructuredResult(summary, outcome, args, context.cut);
 
-  let primaryModified: string | undefined;
-  if (summary.primary && !args.dryRun) {
-    try {
-      primaryModified = (
-        await ctx.fs.stat(summary.primary.path, { signal: ctx.signal })
-      ).stats.mtime.toISOString();
-    } catch {
-      /* result metadata only; the write already succeeded */
-    }
-  }
-  const link = summary.primary
-    ? buildWrittenFileMeta({
-        validPath: summary.primary.path,
-        content: summary.primary.content,
-        dryRun: args.dryRun,
-        lastModified: primaryModified,
-        transport: ctx.transport,
-      }).resourceLink
-    : undefined;
+  // Each written file was stat'd right after its write, inside its lock.
+  const link = primary?.report().resourceLink;
   return link ? { structured, link } : { structured };
 }
 
@@ -600,9 +487,13 @@ export const REPLACE_TEXT = defineTool<typeof SearchAndReplaceInputSchema, Searc
   name: 'replace_text',
   title: 'Search and Replace',
   description:
-    'Find and replace every occurrence of literal text or an RE2 regex, like sed -i, in one file or all files ' +
-    'under a directory, optionally filtered by glob. The pattern runs over the whole file: it can span lines, ' +
-    'and ^ and $ anchor to file start and end. edit replaces one unique exact match.',
+    'Replace every match of literal text or an RE2 regex in one file or across a directory tree. ' +
+    'Use when the same change must land at every occurrence. ' +
+    'Do not use it for one unique snippet; use `edit` instead, `patch` for a unified diff, or `search_text` to only find matches. ' +
+    'A live run rewrites each file as the scan reaches it; one failed file does not stop the others. ' +
+    'Reaching maxMatches (default 100), maxFiles, or the deadline stops the run; files already rewritten stay changed. ' +
+    'Returns changed paths, failures, skip counts, stoppedReason, and an undo id (live runs, when undo is enabled) for `undo`, valid 30 minutes. ' +
+    'isError is set when every file failed or the request is invalid (bad regex, path outside roots).',
   input: SearchAndReplaceInputSchema,
   readOnlyHint: false,
   deadline: true,
@@ -622,37 +513,44 @@ export const REPLACE_TEXT = defineTool<typeof SearchAndReplaceInputSchema, Searc
       `replace_text: '${truncatedPattern}'${dryLabel}` +
       ` \u00b7 ${String(structured.totalMatches)} match(es)` +
       ` in ${String(structured.summary.succeeded)} file(s)` +
-      (structured.summary.failed > 0 ? ` \u00b7 ${String(structured.summary.failed)} failed` : '') +
-      (structured.skippedBinary
-        ? ` \u00b7 ${String(structured.skippedBinary)} binary skipped`
-        : '');
+      (structured.summary.failed > 0 ? ` \u00b7 ${String(structured.summary.failed)} failed` : '');
     // The structured half ships under `_meta`, which clients do not show the
     // model, so the stop state and the diff preview must ride the text.
     const lines = [summaryText];
     const stop = structured.stoppedReason;
-    if (stop === 'timeout') {
-      lines.push(stoppedEarlyLine(stop));
-      // A live run writes as it scans, so a timeout leaves the files it reached
+    if (stop !== undefined) lines.push(stoppedEarlyLine(stop));
+    const skipped = skippedLine(structured);
+    if (skipped) lines.push(skipped);
+    if (structured.excludedDirs)
+      lines.push(
+        excludedLine(
+          structured.excludedDirs,
+          (many) => `name ${many ? 'one' : 'it'} as path to rewrite it`,
+        ),
+      );
+    if (stop !== undefined && !args.dryRun && structured.summary.succeeded > 0) {
+      // A live run writes as it scans, so any early stop leaves the files it reached
       // rewritten. The paths ship under `_meta`, which the model does not see; name
       // them here, or a re-run of a self-matching replacement applies it twice.
-      if (!args.dryRun && structured.summary.succeeded > 0) {
-        const total = structured.summary.succeeded;
-        const shown = structured.results
-          .filter((x) => !('error' in x))
-          .slice(0, 5)
-          .map((x) => x.path)
-          .join(', ');
-        const more = total > 5 ? `, and ${String(total - 5)} more` : '';
-        lines.push(
-          `// ${String(total)} file(s) were already rewritten and stay changed: ${shown}${more}. ` +
-            'Re-running the same replacement applies it to them again; exclude them, or use dryRun first.',
-        );
-      }
-    } else if (stop !== undefined) {
-      // maxResults/maxFiles here are the caller's own caps, so raising one is
-      // what reaches the rest; the search engine's advice to narrow is not.
+      const total = structured.summary.succeeded;
       lines.push(
-        `// scan stopped early: hit the ${stop} limit; later files were not scanned. A higher ${stop} reaches them.`,
+        `// ${String(total)} file(s) were already rewritten and stay changed: ${changedPathList(structured.results, total)}. ` +
+          'A re-run applies the replacement to them again if it still matches searchPattern. Use dryRun first, or set path to a file not yet rewritten.',
+      );
+    } else if (stop === 'maxMatches' || stop === 'maxFiles') {
+      lines.push(`// Raise ${stop} to reach them.`);
+    } else if (
+      stop === undefined &&
+      !args.dryRun &&
+      (!args.returnDiff || structured.diffTruncated === true) &&
+      structured.summary.succeeded > 0
+    ) {
+      // The cases nothing else names the files: the early-stop warning above
+      // lists them, a dry run or a complete returned diff ships the diff, and
+      // the per-file results sit under `_meta`, which the model does not see.
+      // A diff the size budget or deadline cut short does not name them all.
+      lines.push(
+        `// changed: ${changedPathList(structured.results, structured.summary.succeeded)}`,
       );
     }
     const hint =
@@ -660,12 +558,15 @@ export const REPLACE_TEXT = defineTool<typeof SearchAndReplaceInputSchema, Searc
         ? zeroMatchHint({
             ...args,
             filesScanned: structured.filesScanned,
-            // A failed file, or a binary one the needle did hit, explains the
-            // zero better than a guess about the pattern.
+            // A failed, unreadable, or binary file the needle did hit explains
+            // the zero better than a guess about the pattern.
             incomplete:
               stop !== undefined ||
               structured.summary.failed > 0 ||
-              Boolean(structured.skippedBinary),
+              Boolean(structured.skippedBinary) ||
+              Boolean(structured.skippedTooLarge) ||
+              Boolean(structured.skippedInaccessible) ||
+              structured.excludedDirs !== undefined,
           })
         : undefined;
     if (hint) lines.push(hint);
@@ -673,9 +574,7 @@ export const REPLACE_TEXT = defineTool<typeof SearchAndReplaceInputSchema, Searc
     // full relative path, not the basename: the error message may not carry
     // the path, and two same-named files in different directories must not
     // render as the same row.
-    for (const r of structured.results.filter((x) => 'error' in x).slice(0, 3)) {
-      lines.push(`// ${r.path}: ${r.error.code} ${r.error.message}`);
-    }
+    lines.push(...failureLines(structured.results));
     if (structured.diffTruncated) {
       lines.push(
         `// diff cut at ${String(MAX_DIFF_SIZE / 1024)} KB: some files' changes are not shown.`,

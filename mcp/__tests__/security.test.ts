@@ -1,13 +1,14 @@
 import assert from 'node:assert/strict';
 import { mkdir, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 
 import { cli } from '../src/core/config.ts';
 import { ErrorCode } from '../src/core/errors.ts';
-import type { PathGuard } from '../src/core/path.ts';
-import { SensitiveMatcher } from '../src/core/sensitive.ts';
+import { IS_CASE_INSENSITIVE_FS } from '../src/core/path-utils.ts';
+import { PathGuard } from '../src/core/path.ts';
+import { describeSensitivePolicy, SensitiveMatcher } from '../src/core/sensitive.ts';
 import {
   cleanupTestRoot,
   createTestRoot,
@@ -62,6 +63,60 @@ describe('Security (P0)', () => {
       );
     });
 
+    it('TC-SEC-006b: delete refuses a link that sits outside the root behind a linked parent', async (t) => {
+      const outside = await createTestRoot();
+      try {
+        await mkdir(join(outside, 'sub'));
+        const skip = (): void => t.skip('symlink not permitted');
+        if (!(await trySymlink(outside, join(root, 'linkdir'), skip))) return;
+        if (!(await trySymlink(join(outside, 'sub'), join(outside, 'victim'), skip))) return;
+        await assert.rejects(
+          guard.validatePathForDelete(join(root, 'linkdir', 'victim')),
+          fsErrorMatcher(ErrorCode.ACCESS_DENIED),
+        );
+      } finally {
+        await cleanupTestRoot(outside);
+      }
+    });
+
+    it('TC-SEC-006d: delete applies path patterns through an aliased parent', async (t) => {
+      // `alias/credentials` matches no pattern as typed; `.aws/credentials`
+      // only shows once the parent is resolved, for a file and for a link.
+      const skip = (): void => t.skip('symlink not permitted');
+      await mkdir(join(root, '.aws', 'linked'), { recursive: true });
+      await writeTestFile(root, '.aws/credentials', 'KEY');
+      if (!(await trySymlink(join(root, '.aws'), join(root, 'alias'), skip))) return;
+      await assert.rejects(
+        guard.validatePathForDelete(join(root, 'alias', 'credentials')),
+        fsErrorMatcher(ErrorCode.ACCESS_DENIED),
+      );
+      await rm(join(root, '.aws', 'credentials'));
+      if (
+        !(await trySymlink(join(root, '.aws', 'linked'), join(root, '.aws', 'credentials'), skip))
+      )
+        return;
+      await assert.rejects(
+        guard.validatePathForDelete(join(root, 'alias', 'credentials')),
+        fsErrorMatcher(ErrorCode.ACCESS_DENIED),
+      );
+    });
+
+    it('TC-SEC-006c: write refuses to follow a dangling link stored outside the root', async (t) => {
+      // The link points back inside, so only its location makes it untrusted.
+      const outside = await createTestRoot();
+      try {
+        const skip = (): void => t.skip('symlink not permitted');
+        if (!(await trySymlink(outside, join(root, 'linkdir'), skip))) return;
+        if (!(await trySymlink(join(root, 'missing'), join(outside, 'dangling'), skip))) return;
+        await assert.rejects(
+          guard.validatePathForWrite(join(root, 'linkdir', 'dangling', 'new.txt')),
+          fsErrorMatcher(ErrorCode.ACCESS_DENIED),
+        );
+      } finally {
+        await cleanupTestRoot(outside);
+      }
+    });
+
     it('TC-SEC-007: Blocks absolute path outside root', async () => {
       const outsidePath = resolve(tmpdir(), 'some-other-dir', 'file.txt');
 
@@ -79,7 +134,7 @@ describe('Security (P0)', () => {
         guard.validateExistingPath(envPath),
         fsErrorMatcher(
           ErrorCode.ACCESS_DENIED,
-          /--allow <pattern>[\s\S]*FS_ALLOWLIST[\s\S]*--allow-sensitive[\s\S]*FS_ALLOW_SENSITIVE=1/,
+          /--allow <pattern>[\s\S]*FS_ALLOWLIST[\s\S]*Unblocked secret files[\s\S]*--allow-sensitive[\s\S]*FS_ALLOW_SENSITIVE=1[\s\S]*Extra blocked files setting stay blocked/,
         ),
         'Should reject access to .env',
       );
@@ -118,6 +173,145 @@ describe('Security (P0)', () => {
       await writeTestFile(root, 'src/aux.ts', 'export const x = 1;\n');
       const resolved = await guard.validateExistingPath(auxPath);
       assert.ok(resolved.endsWith('aux.ts'));
+    });
+
+    it('TC-SEC-015: a trailing dot or space is refused on Windows and ordinary elsewhere', async () => {
+      for (const name of ['notes.txt.', 'notes.txt ']) {
+        const target = join(root, 'src', name);
+        if (process.platform === 'win32') {
+          await assert.rejects(
+            guard.validateExistingPath(target),
+            fsErrorMatcher(
+              ErrorCode.INVALID_INPUT,
+              /ends in a dot or a space\. Windows programs strip such names or cannot open them\. Remove the trailing character\./,
+            ),
+          );
+          continue;
+        }
+        await writeTestFile(root, `src/${name}`, 'x\n');
+        assert.ok((await guard.validateExistingPath(target)).endsWith(name));
+      }
+    });
+
+    it(
+      'TC-SEC-016: superscript and spaced device names are refused on Windows',
+      { skip: process.platform !== 'win32' },
+      async () => {
+        for (const name of ['NUL .txt', 'COM¹', 'LPT².log']) {
+          await assert.rejects(
+            guard.validateExistingPath(join(root, 'src', name)),
+            fsErrorMatcher(ErrorCode.ACCESS_DENIED, /Reserved Windows device name/),
+          );
+        }
+      },
+    );
+
+    it(
+      'TC-SEC-017: no grant is offered for an outside path with a trailing dot',
+      { skip: process.platform !== 'win32' },
+      async () => {
+        assert.deepStrictEqual(
+          await guard.precheckAccess([join(root, '..', 'elsewhere', 'a.txt.')]),
+          [],
+        );
+      },
+    );
+
+    it('TC-SEC-018: a root whose folder name ends in a dot still serves its files', async () => {
+      const dotted = join(root, 'proj.');
+      await writeTestFile(dotted, 'a.txt', 'x\n');
+      const dottedGuard = await makeGuard([dotted]);
+      assert.ok((await dottedGuard.validateExistingPath(join(dotted, 'a.txt'))).endsWith('a.txt'));
+      if (process.platform === 'win32') {
+        await assert.rejects(
+          dottedGuard.validateExistingPath(join(dotted, 'b.txt ')),
+          fsErrorMatcher(ErrorCode.INVALID_INPUT, /ends in a dot or a space/),
+        );
+      }
+    });
+
+    it('TC-SEC-043: a Unicode case-fold look-alike sibling of the root is outside it', async (t) => {
+      if (!IS_CASE_INSENSITIVE_FS) {
+        t.skip('case folding applies on a case-insensitive filesystem');
+        return;
+      }
+      const parent = await createTestRoot();
+      try {
+        const inside = join(parent, 'kroot');
+        const lookalike = join(parent, 'Kroot');
+        await mkdir(inside);
+        try {
+          await mkdir(lookalike);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+          t.skip('filesystem folds U+212A onto k, so the look-alike sibling cannot exist');
+          return;
+        }
+        await writeFile(join(lookalike, 'secret.txt'), 'KELVIN-SECRET');
+        const kGuard = await makeGuard([inside]);
+        const denied = fsErrorMatcher(ErrorCode.ACCESS_DENIED, /Outside allowed directories/);
+        await assert.rejects(kGuard.validateExistingPath(join(lookalike, 'secret.txt')), denied);
+        await assert.rejects(kGuard.validatePathForWrite(join(lookalike, 'planted.txt')), denied);
+        await assert.rejects(kGuard.validatePathForDelete(join(lookalike, 'secret.txt')), denied);
+      } finally {
+        await cleanupTestRoot(parent);
+      }
+    });
+
+    it('TC-SEC-044: a root whose name differs only in non-ASCII case is refused', async (t) => {
+      if (!IS_CASE_INSENSITIVE_FS) {
+        t.skip('case folding applies on a case-insensitive filesystem');
+        return;
+      }
+      const parent = await createTestRoot();
+      try {
+        // Review Focus 1: a root whose own name differs only in non-ASCII case is refused, never served.
+        const cafe = join(parent, 'café');
+        await mkdir(cafe);
+        await writeFile(join(cafe, 'x.txt'), 'x');
+        const cafeGuard = await makeGuard([cafe]);
+        const denied = fsErrorMatcher(ErrorCode.ACCESS_DENIED, /Outside allowed directories/);
+        await assert.rejects(cafeGuard.validateExistingPath(join(parent, 'CAFÉ', 'x.txt')), denied);
+        assert.ok(
+          (await cafeGuard.validateExistingPath(join(parent, 'CAFé', 'x.txt'))).endsWith('x.txt'),
+        ); // ASCII case still folds
+      } finally {
+        await cleanupTestRoot(parent);
+      }
+    });
+
+    it('TC-SEC-041: an NTFS alternate data stream path is refused for read, write and delete on Windows', async (t) => {
+      if (process.platform !== 'win32') {
+        t.skip('alternate data streams are an NTFS feature');
+        return;
+      }
+      await writeTestFile(root, 'a.txt', 'x');
+      const adsMatcher = fsErrorMatcher(
+        ErrorCode.INVALID_INPUT,
+        /NTFS alternate data streams are not supported/,
+      );
+      for (const name of ['a.txt:hidden', 'a.txt::$DATA', 'new.txt:s', 'dir:x\\f.txt']) {
+        const p = join(root, name);
+        await assert.rejects(guard.validateExistingPath(p), adsMatcher, `read ${name}`);
+        await assert.rejects(guard.validatePathForWrite(p), adsMatcher, `write ${name}`);
+        await assert.rejects(guard.validatePathForDelete(p), adsMatcher, `delete ${name}`);
+      }
+      // The drive colon inside a \\?\ prefix is not a stream; the trailing one is.
+      await assert.rejects(
+        guard.validatePathForWrite(`\\\\?\\${join(root, 'b.txt:s')}`),
+        adsMatcher,
+      );
+      // A plain path under the same root still validates.
+      assert.ok((await guard.validateExistingPath(join(root, 'a.txt'))).endsWith('a.txt'));
+    });
+
+    it('TC-SEC-042: a colon in a file name stays an ordinary name on POSIX', async (t) => {
+      if (process.platform === 'win32') {
+        t.skip('a colon names a stream on Windows');
+        return;
+      }
+      const resolved = await guard.validatePathForWrite(join(root, 'a:b.txt'));
+      assert.ok(resolved.endsWith('a:b.txt'));
     });
 
     it('TC-SEC-020: a sibling whose name starts with the root name and a backslash stays outside', async (t) => {
@@ -176,6 +370,68 @@ describe('Security (P0)', () => {
         'Should allow .env when patterns are empty',
       );
       assert.strictEqual(matcher.isSensitive('server.pem'), false);
+    });
+
+    it('blocks private key and credential files by default', () => {
+      const matcher = new SensitiveMatcher();
+      for (const name of [
+        '.envrc',
+        'deploy.ppk',
+        'app.jks',
+        'app.keystore',
+        'key.p8',
+        '.dockercfg',
+        '.s3cfg',
+        '.htpasswd',
+      ]) {
+        assert.strictEqual(matcher.isSensitive(`/w/${name}`), true, name);
+      }
+      assert.strictEqual(matcher.isSensitive('/w/DEPLOY.PPK'), true, 'case-folded');
+      assert.strictEqual(matcher.isSensitive('/w/key.p8.md'), false, 'a suffix is another name');
+      assert.strictEqual(matcher.isSensitive('/w/.envrc.example'), false);
+    });
+
+    it('lets --allow lift a new built-in pattern', async () => {
+      await withEnv({ FS_ALLOWLIST: 'debug.keystore' }, () => {
+        const matcher = new SensitiveMatcher();
+        assert.strictEqual(matcher.isSensitive('/w/debug.keystore'), false);
+        assert.strictEqual(matcher.isSensitive('/w/release.keystore'), true);
+      });
+    });
+
+    it('an empty or unfilled FS_ALLOWLIST lifts nothing', async () => {
+      for (const value of ['', '${user_config.allow_patterns}']) {
+        await withEnv({ FS_ALLOWLIST: value }, () => {
+          const matcher = new SensitiveMatcher();
+          assert.strictEqual(matcher.isSensitive('/w/.env'), true);
+          assert.strictEqual(matcher.isSensitive('/w/.env.example'), true);
+        });
+      }
+    });
+
+    it('the examples in the extension settings do what their text says', async () => {
+      await withEnv(
+        {
+          FS_DENYLIST: 'private/**, *.sqlite, salaries.xlsx',
+          FS_ALLOWLIST: '.env.example, debug.keystore',
+        },
+        () => {
+          const matcher = new SensitiveMatcher();
+          for (const blocked of [
+            '/w/private/a.txt',
+            '/w/sub/private/c.txt',
+            '/w/sub/data.sqlite',
+            '/w/sub/salaries.xlsx',
+            '/w/.env',
+            '/w/release.keystore',
+          ]) {
+            assert.strictEqual(matcher.isSensitive(blocked), true, blocked);
+          }
+          for (const open of ['/w/.env.example', '/w/debug.keystore', '/w/ok.txt']) {
+            assert.strictEqual(matcher.isSensitive(open), false, open);
+          }
+        },
+      );
     });
 
     it('TC-SEC-013: Custom FS_DENYLIST rules', () => {
@@ -458,6 +714,27 @@ describe('Security (P0)', () => {
         '.docker/config.json',
         '.kube/config',
         'gcloud/application_default_credentials.json',
+        '.git/config',
+        '.git/modules/sub/config',
+        '.git/modules/a/b/config',
+        '.yarnrc.yml',
+        '.config/gh/hosts.yml',
+        '.azure/accessTokens.json',
+        '.azure/a/b.json',
+        '.config/gcloud/credentials.db',
+        'terraform.tfstate',
+        'x.tfstate.backup',
+        'terraform.tfvars',
+        'prod.auto.tfvars',
+        'prod.tfvars.json',
+        '.dev.vars',
+        '.dev.vars.staging',
+        '.my.cnf',
+        // Where the same tools keep their credentials on Windows.
+        'C:/Users/u/AppData/Roaming/gcloud/credentials.db',
+        'C:/Users/u/AppData/Roaming/gcloud/legacy_credentials/a/adc.json',
+        'C:/Users/u/AppData/Roaming/GitHub CLI/hosts.yml',
+        'C:/Users/u/AppData/Roaming/terraform.d/credentials.tfrc.json',
       ];
       for (const name of denied) {
         assert.strictEqual(matcher.isSensitive(name), true, `${name} must be denied`);
@@ -465,10 +742,121 @@ describe('Security (P0)', () => {
       // `*id_ed25519*` also catches `id_ed25519.pub`, exactly as `*id_rsa*`
       // catches `id_rsa.pub` today — an accepted over-match, so no `.pub`
       // or `.md` sibling is asserted readable here.
-      const allowed = ['docker/config.json', 'kube/config', 'netrc.txt', 'README.md'];
+      const allowed = [
+        'docker/config.json',
+        'kube/config',
+        'netrc.txt',
+        'README.md',
+        '.git/HEAD',
+        '.git/modules/sub/HEAD',
+        'git/config',
+        'src/config',
+        '.config/gh/config.yml',
+        'azure/x',
+        'tfstate.md',
+        'tfvars.md',
+        'dev.vars',
+        'my.cnf',
+        'gcloud/credentials.db',
+        'C:/Users/u/AppData/Roaming/GitHub CLI/config.yml',
+        'C:/Users/u/AppData/Roaming/terraform.d/plugins/x',
+      ];
       for (const name of allowed) {
         assert.strictEqual(matcher.isSensitive(name), false, `${name} must stay readable`);
       }
+    });
+
+    it('a verdict is the same when asked again, also past what the matcher remembers', () => {
+      const matcher = new SensitiveMatcher();
+      for (let round = 0; round < 2; round++) {
+        for (let i = 0; i < 5000; i++) {
+          assert.strictEqual(matcher.isSensitive(`/r/d${String(i)}/.env`), true);
+          assert.strictEqual(matcher.isSensitive(`/r/d${String(i)}/readme.md`), false);
+        }
+      }
+    });
+
+    it('--allow lifts a newly denied file', async () => {
+      await withEnv({ FS_ALLOWLIST: '.git/config' }, () => {
+        assert.strictEqual(new SensitiveMatcher().isSensitive('/r/.git/config'), false);
+      });
+    });
+
+    it('every built-in deny entry is pinned and is the only one denying its fixture', async () => {
+      // One fixture per entry. Mutation testing generates no mutants inside the
+      // `as const` list, so this table is what catches a dropped or edited entry.
+      const fixtures: Record<string, string> = {
+        '.env': '/r/.env',
+        '.env.*': '/r/.env.local',
+        '.envrc': '/r/.envrc',
+        '.htpasswd': '/r/.htpasswd',
+        '.dockercfg': '/home/u/.dockercfg',
+        '.s3cfg': '/home/u/.s3cfg',
+        '*.ppk': '/r/deploy.ppk',
+        '*.jks': '/r/app.jks',
+        '*.keystore': '/r/app.keystore',
+        '*.p8': '/r/key.p8',
+        '.npmrc': '/r/.npmrc',
+        '.pypirc': '/r/.pypirc',
+        '.netrc': '/r/.netrc',
+        _netrc: '/r/_netrc',
+        '.git-credentials': '/r/.git-credentials',
+        '.pgpass': '/r/.pgpass',
+        '.ssh/**': '/home/u/.ssh/config',
+        '.gnupg/**': '/home/u/.gnupg/secring.gpg',
+        '.aws/**': '/home/u/.aws/sso/cache/abc.json',
+        '.kube/**': '/home/u/.kube/cache/token',
+        '.vault-token': '/home/u/.vault-token',
+        '.terraform.d/credentials*': '/home/u/.terraform.d/credentials.tfrc.json',
+        '.cargo/credentials*': '/home/u/.cargo/credentials.toml',
+        '.docker/config.json': '/home/u/.docker/config.json',
+        'application_default_credentials.json': '/r/application_default_credentials.json',
+        '.mcpregistry_*_token': '/r/.mcpregistry_github_token',
+        '.git/config': '/r/.git/config',
+        '.git/modules/**/config': '/r/.git/modules/sub/config',
+        '.yarnrc.yml': '/r/.yarnrc.yml',
+        '.config/gh/hosts.yml': '/home/u/.config/gh/hosts.yml',
+        '.azure/**': '/home/u/.azure/accessTokens.json',
+        '.config/gcloud/**': '/home/u/.config/gcloud/credentials.db',
+        '*.tfstate': '/r/terraform.tfstate',
+        '*.tfstate.*': '/r/terraform.tfstate.backup',
+        '*.tfvars': '/r/terraform.tfvars',
+        '*.tfvars.json': '/r/prod.tfvars.json',
+        '.dev.vars': '/r/.dev.vars',
+        '.dev.vars.*': '/r/.dev.vars.staging',
+        '.my.cnf': '/home/u/.my.cnf',
+        'AppData/Roaming/gcloud/**': '/u/AppData/Roaming/gcloud/credentials.db',
+        'AppData/Roaming/GitHub CLI/hosts.yml': '/u/AppData/Roaming/GitHub CLI/hosts.yml',
+        'AppData/Roaming/terraform.d/credentials*':
+          '/u/AppData/Roaming/terraform.d/credentials.tfrc.json',
+        '*.pem': '/r/server.pem',
+        '*.key': '/r/server.key',
+        '*.p12': '/r/cert.p12',
+        '*.pfx': '/r/cert.pfx',
+        '*.crt': '/r/cert.crt',
+        '*.cer': '/r/cert.cer',
+        '*id_rsa*': '/r/id_rsa',
+        '*id_dsa*': '/r/id_dsa',
+        '*id_ecdsa*': '/r/id_ecdsa',
+        '*id_ed25519*': '/r/id_ed25519',
+      };
+      await withEnv(
+        { FS_ALLOW_SENSITIVE: undefined, FS_DENYLIST: undefined, FS_ALLOWLIST: undefined },
+        () => {
+          const builtin = describeSensitivePolicy().builtinDeny;
+          assert.deepStrictEqual([...builtin].sort(), Object.keys(fixtures).sort());
+          const matcher = new SensitiveMatcher();
+          for (const [entry, fixture] of Object.entries(fixtures)) {
+            assert.strictEqual(matcher.isSensitive(fixture), true, `${entry} must deny ${fixture}`);
+            const without = new SensitiveMatcher(builtin.filter((p) => p !== entry));
+            assert.strictEqual(
+              without.isSensitive(fixture),
+              false,
+              `${fixture} must be denied by ${entry} alone`,
+            );
+          }
+        },
+      );
     });
 
     it('TC-ALLOW-010: wildcard allow relief reaches hidden files', async () => {
@@ -685,6 +1073,58 @@ describe('Security (P0)', () => {
         assert.strictEqual(matcher.isSensitive('/r/secrets/a/b/credentials'), true);
         assert.strictEqual(matcher.isSensitive('/r/credentials'), false);
       });
+    });
+  });
+
+  describe('credential folders', () => {
+    const credentialPaths = [
+      '.ssh/deploy_key',
+      '.ssh/config',
+      '.aws/sso/cache/abc.json',
+      '.gnupg/secring.gpg',
+      '.vault-token',
+      '.terraform.d/credentials.tfrc.json',
+      '.cargo/credentials.toml',
+      '.kube/cache/token',
+    ];
+
+    it('blocks each file', async () => {
+      await withEnv(
+        { FS_ALLOWLIST: undefined, FS_DENYLIST: undefined, FS_ALLOW_SENSITIVE: undefined },
+        () => {
+          const guard = new PathGuard();
+          for (const p of credentialPaths) {
+            assert.strictEqual(guard.isSensitive(join(homedir(), p)), true, p);
+          }
+        },
+      );
+    });
+
+    it('does not block a folder that only ends the same way', async () => {
+      await withEnv(
+        { FS_ALLOWLIST: undefined, FS_DENYLIST: undefined, FS_ALLOW_SENSITIVE: undefined },
+        () => {
+          const guard = new PathGuard();
+          for (const p of ['my.ssh/x', 'not.aws/x', 'vault-token']) {
+            assert.strictEqual(guard.isSensitive(join(homedir(), p)), false, p);
+          }
+        },
+      );
+    });
+
+    it('one allow entry relieves one file', async () => {
+      await withEnv(
+        {
+          FS_ALLOWLIST: '.ssh/known_hosts',
+          FS_DENYLIST: undefined,
+          FS_ALLOW_SENSITIVE: undefined,
+        },
+        () => {
+          const guard = new PathGuard();
+          assert.strictEqual(guard.isSensitive(join(homedir(), '.ssh/known_hosts')), false);
+          assert.strictEqual(guard.isSensitive(join(homedir(), '.ssh/deploy_key')), true);
+        },
+      );
     });
   });
 

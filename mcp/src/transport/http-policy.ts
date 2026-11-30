@@ -12,7 +12,7 @@ import type { NextFunction, Request, RequestHandler, Response } from 'express';
 
 import { ErrorCode, FsError } from '../core/errors.ts';
 import { Logger } from '../core/observability.ts';
-import { splitCsvList } from '../core/util.ts';
+import { MIB, splitCsvList } from '../core/util.ts';
 import { jsonRpcError } from './shared.ts';
 
 const MAX_BEARER_TOKEN_LENGTH = 4096;
@@ -63,6 +63,11 @@ export function isLoopbackHttpHost(host: string): boolean {
   );
 }
 
+/** `host` as it goes in a URL: a bare IPv6 address needs brackets. */
+export function formatHttpHost(host: string): string {
+  return host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
+}
+
 /** A bind to every interface. Clients never send `Host: 0.0.0.0`, so this bind
  * cannot derive its allowed-host set from itself. */
 function isWildcardHttpHost(host: string): boolean {
@@ -93,11 +98,11 @@ export function validateBearerAuthorization(
   apiKey: string,
   authHeader: unknown,
 ): authHeader is string {
-  const bearerPrefix = 'Bearer ';
-  if (typeof authHeader !== 'string' || !authHeader.startsWith(bearerPrefix)) {
+  // The scheme name is case-insensitive (RFC 9110, section 11.1).
+  if (typeof authHeader !== 'string' || !/^bearer /iu.test(authHeader)) {
     return false;
   }
-  const userKey = authHeader.slice(bearerPrefix.length).trim();
+  const userKey = authHeader.slice('Bearer '.length).trim();
   const normalizedApiKey = apiKey.trim();
   if (userKey.length > MAX_BEARER_TOKEN_LENGTH || normalizedApiKey.length === 0) {
     return false;
@@ -124,7 +129,7 @@ export function assertHttpBindingPolicy(host: string, apiKey: string | undefined
     if (apiKey !== undefined && !isSecureApiKey(apiKey)) {
       throw new FsError(
         ErrorCode.PERMISSION_DENIED,
-        'The configured API key (--api-key / FS_API_KEY) is insecure (minimum 16 characters).',
+        'The API key (--api-key / FS_API_KEY) is insecure: it needs at least 16 characters.',
       );
     }
     return;
@@ -132,7 +137,7 @@ export function assertHttpBindingPolicy(host: string, apiKey: string | undefined
   if (isSecureApiKey(apiKey)) return;
   throw new FsError(
     ErrorCode.PERMISSION_DENIED,
-    `Refusing to bind HTTP server to non-loopback host '${host}' without a secure API key (set --api-key or FS_API_KEY, minimum 16 characters).`,
+    `Refusing to bind HTTP server to non-loopback host '${host}' without an API key of at least 16 characters. Set --api-key or FS_API_KEY.`,
   );
 }
 
@@ -156,17 +161,24 @@ export function resolveAllowedHosts(
 }
 
 /**
- * Express's `trust proxy` setting from `FS_TRUST_PROXY`. A
- * non-negative integer hop count parses to a number (Express counts hops from
- * the socket); anything else (a subnet name/expression, or a negative/
- * non-integer string) passes through unchanged for Express to interpret.
- * `undefined` means the env var was unset or empty — leave Express's default
- * (disabled) in place.
+ * Express's `trust proxy` setting from `FS_TRUST_PROXY`: the reverse proxy's
+ * address (IP, CIDR, comma list, or an Express name such as `loopback`),
+ * passed through for Express to compile. Hop counts and true/false are
+ * refused: they trust `X-Forwarded-For` from whatever peer connects, so a
+ * client reaching the server directly could forge its IP and get a fresh
+ * rate-limit bucket per request (GHSA-f423-gwmw-6wwh). `undefined` means the
+ * env var was unset or blank — leave Express's default (disabled) in place.
  */
-export function resolveTrustProxySetting(value: string | undefined): number | string | undefined {
-  if (!value) return undefined;
-  const hops = Number(value);
-  return Number.isInteger(hops) && hops >= 0 ? hops : value;
+export function resolveTrustProxySetting(value: string | undefined): string | undefined {
+  const trimmed = value?.trim();
+  if (!trimmed) return undefined;
+  if (!Number.isNaN(Number(trimmed)) || /^(true|false)$/i.test(trimmed)) {
+    throw new FsError(
+      ErrorCode.INVALID_INPUT,
+      `FS_TRUST_PROXY no longer accepts a hop count or true/false ('${trimmed}'), because a hop count trusts X-Forwarded-For from any client. Set it to the proxy address, such as FS_TRUST_PROXY=loopback or FS_TRUST_PROXY=10.0.0.5. Unset it if there is no proxy.`,
+    );
+  }
+  return trimmed;
 }
 
 /**
@@ -189,7 +201,7 @@ export function assertHttpHostPolicy(
   if (allowedHosts.length > 0) return;
   throw new FsError(
     ErrorCode.PERMISSION_DENIED,
-    `Refusing to bind wildcard host '${host}' without FS_ALLOWED_HOSTS. Set it to the public hostname(s) clients send, or set FS_ALLOW_UNRESTRICTED_HOSTS=true to accept the risk.`,
+    `Refusing to bind wildcard host '${host}' without FS_ALLOWED_HOSTS. Set it to the hostnames clients send, or set FS_ALLOW_UNRESTRICTED_HOSTS=true to accept the risk.`,
   );
 }
 
@@ -220,7 +232,7 @@ export function protectedResourceUrl(
     // RFC 8707 §2: a resource indicator must not carry a fragment.
     if (parsed) return resourceUrlFromServerUrl(parsed);
     Logger.warn(
-      `[HTTP] Ignoring unparseable FS_PUBLIC_URL: ${configured}. Deriving the resource identifier from the Host header instead.`,
+      `[HTTP] FS_PUBLIC_URL is not a valid URL: ${configured}. Using the Host header instead.`,
     );
   }
   // With no Host validator mounted (FS_ALLOW_UNRESTRICTED_HOSTS=1)
@@ -286,6 +298,10 @@ export function bearerAuthMiddleware(
       // `expiresAt` is deliberately omitted: a static API key has no expiry and
       // there is no `exp` claim or introspection response to read one from.
       // Populate it from the token if this ever moves to issued tokens.
+      // A future issued-token verifier MUST stamp the authenticated user's
+      // subject into `authInfo.extra.sub`: confirmation rounds seal to that
+      // subject (roundCallerOf in core/input-required.ts), so two users of one
+      // client cannot share an approval.
       const presented = authHeader.slice('Bearer '.length).trim();
       req.auth = {
         token: presented,
@@ -373,10 +389,19 @@ interface RateBucket {
 // Fixed 60s window; never tuned, so it is a constant rather than config plumbing.
 const RATE_LIMIT_WINDOW_MS = 60_000;
 
+const MAX_RATE_LIMIT_BUCKETS = 10_000;
+
+export interface RateLimiterMiddleware extends RequestHandler {
+  close: () => void;
+}
+
 /**
  * Fixed-window per-client-IP rate limiter.
  */
-export function createRateLimiter(max: number): RequestHandler {
+export function createRateLimiter(
+  max: number,
+  maxBuckets = MAX_RATE_LIMIT_BUCKETS,
+): RateLimiterMiddleware {
   const buckets = new Map<string, RateBucket>();
   const sweep = setInterval(() => {
     const cutoff = Date.now() - RATE_LIMIT_WINDOW_MS * 2;
@@ -386,11 +411,24 @@ export function createRateLimiter(max: number): RequestHandler {
   }, RATE_LIMIT_WINDOW_MS);
   sweep.unref();
 
-  return (req: Request, res: Response, next: NextFunction): void => {
+  const middleware: RequestHandler = (req: Request, res: Response, next: NextFunction): void => {
     const ip = req.ip ?? req.socket.remoteAddress ?? 'unknown';
     const now = Date.now();
     let bucket = buckets.get(ip);
     if (!bucket || now - bucket.windowStart >= RATE_LIMIT_WINDOW_MS) {
+      if (bucket) {
+        buckets.delete(ip);
+      } else if (buckets.size >= maxBuckets) {
+        // Buckets stay in ascending windowStart order; stop at the first active window.
+        for (const [trackedIp, trackedBucket] of buckets) {
+          if (now - trackedBucket.windowStart < RATE_LIMIT_WINDOW_MS) break;
+          buckets.delete(trackedIp);
+        }
+        if (buckets.size >= maxBuckets) {
+          const oldest = buckets.keys().next().value;
+          if (oldest !== undefined) buckets.delete(oldest);
+        }
+      }
       bucket = { windowStart: now, count: 0 };
       buckets.set(ip, bucket);
     }
@@ -406,5 +444,80 @@ export function createRateLimiter(max: number): RequestHandler {
     sendJsonRpcError(res, 429, JSONRPC_SERVER_ERROR, 'Rate limit exceeded', null, {
       'Retry-After': String(retryAfterSec),
     });
+  };
+
+  const limiter = middleware as RateLimiterMiddleware;
+  limiter.close = () => {
+    clearInterval(sweep);
+    buckets.clear();
+  };
+  return limiter;
+}
+
+// ─── Request body budget ──────────────────────────────────────────────────────
+
+function parseContentLength(header: string | string[] | undefined): number | undefined {
+  if (typeof header !== 'string') return undefined;
+  const trimmed = header.trim();
+  if (!/^\d+$/.test(trimmed)) return undefined;
+  const value = Number(trimmed);
+  return Number.isSafeInteger(value) ? value : undefined;
+}
+
+/** Bytes reserved for sub-MiB bodies, so ordinary tool calls never wait behind large uploads. */
+const SMALL_BODY_BUDGET_BYTES = 32 * MIB;
+
+/**
+ * Bounds the request bytes being buffered and parsed at once: each body is held
+ * whole, so a few parallel near-limit uploads could otherwise exhaust the heap.
+ * Bodies under 1 MiB draw on their own pool, so the total stays bounded while
+ * large uploads cannot starve small calls.
+ */
+export function createBodyBudget(
+  budgetBytes: number,
+  unknownCost: number,
+  smallBudgetBytes = SMALL_BODY_BUDGET_BYTES,
+): RequestHandler {
+  const large = { inFlight: 0, limit: budgetBytes };
+  const small = { inFlight: 0, limit: smallBudgetBytes };
+
+  return (req: Request, res: Response, next: NextFunction): void => {
+    const parsedLength = parseContentLength(req.headers['content-length']);
+    // express.json inflates gzip/deflate/br, so Content-Length undercounts an
+    // encoded body: charge the most it can grow to (the parser's own limit).
+    const encoding = req.headers['content-encoding'];
+    const encoded = encoding !== undefined && encoding.trim().toLowerCase() !== 'identity';
+    const cost = encoded ? unknownCost : (parsedLength ?? unknownCost);
+    const pool = cost < MIB ? small : large;
+
+    if (pool.inFlight + cost > pool.limit) {
+      sendJsonRpcError(
+        res,
+        503,
+        JSONRPC_SERVER_ERROR,
+        'Server busy: too many request bytes in flight. Retry shortly.',
+        null,
+        {
+          'Retry-After': '1',
+        },
+      );
+      return;
+    }
+
+    pool.inFlight += cost;
+    let released = false;
+    const release = (): void => {
+      if (released) return;
+      released = true;
+      pool.inFlight -= cost;
+    };
+
+    if (res.closed || res.destroyed) {
+      release();
+    } else {
+      res.once('close', release);
+    }
+
+    next();
   };
 }

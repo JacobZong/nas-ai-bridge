@@ -8,10 +8,12 @@
 // `requestState` round-trips through the client (attacker-controlled on
 // re-entry), so it is sealed with the SDK's HMAC-SHA256 codec. The payload binds
 // each confirmation to its operation kind and sorted target-path set (spec R9,
-// R10); the handler additionally rejects any retry whose decoded paths do not
-// match the retried request's parameters (the codec only proves the state was
-// not tampered — it cannot see the current args).
+// R10). For the access grant, `pendingRoundTrip` additionally rejects any retry
+// whose decoded paths do not match the retried request's parameters (the codec
+// only proves the state was not tampered — it cannot see the current args);
+// delete/move/copy/create ask again via `confirmation.ts` instead.
 import type {
+  AuthInfo,
   ClientCapabilities,
   InputRequest,
   InputRequiredResult,
@@ -29,33 +31,41 @@ import { randomBytes } from 'node:crypto';
 
 import * as z from 'zod/v4';
 
-import { ErrorCode, FsError } from './errors.ts';
-import type { FileType } from './fs.ts';
+import { ASK_PERSON_TO_DELETE, ErrorCode, FsError } from './errors.ts';
+import { joinRoster } from './fmt.ts';
+import type { EntryIdentity } from './fs.ts';
 import { Logger } from './observability.ts';
 
 /** The destructive operation a pending confirmation authorizes. */
 type PendingOp = 'delete' | 'move' | 'copy' | 'create' | 'grant';
 
-/** The original filesystem object covered by a recursive-delete confirmation. */
-export interface PendingDeleteIdentity {
+/** The entry a confirmation round showed the client for one sealed path. */
+interface SealedIdentity extends EntryIdentity {
   readonly path: string;
-  readonly itemType: FileType;
-  readonly dev: number;
-  readonly ino: number;
-  readonly birthtimeMs: number;
+  /** The round's prompt carried the tool's warning for this entry. */
+  readonly warned?: true;
 }
 
 /**
  * Integrity-protected state minted into an `input_required` result and echoed
  * back by the client on retry. `paths` is the sorted canonical set of target
- * paths the confirmation covers; the handler compares it to the retried
- * request's parameters and rejects a mismatch (R9).
+ * paths the confirmation covers; for the access grant the handler compares it
+ * to the retried request's parameters and rejects a mismatch (R9), while the
+ * Confirmation ops ask again on a mismatch (see `confirmation.ts`).
  */
 export interface PendingState {
   readonly op: PendingOp;
   readonly paths: readonly string[];
-  /** Original objects, preserved on reissue; legacy tokens without these cannot authorize delete. */
-  readonly deleteIdentities?: readonly PendingDeleteIdentity[];
+  /**
+   * The entries the round showed, one per path; a Confirmation state without
+   * them is treated as no state (see `confirmation.ts`).
+   */
+  readonly identities?: readonly SealedIdentity[];
+  /**
+   * Set on the state of a round minted because a sealed entry was swapped or a
+   * new one appeared. Sealed like `reissued`, so the re-prompt happens once.
+   */
+  readonly reprompted?: true;
   /**
    * Set on the state of a round minted because the previous round's answer
    * was dropped by the SDK (`droppedInputResponseKeys`). Sealed in the HMAC
@@ -76,8 +86,8 @@ export interface PendingCtx {
   /** `ctx.mcpReq.droppedInputResponseKeys` for this round; see `ToolCtx`. */
   readonly droppedInputResponseKeys?: readonly string[] | undefined;
   readonly inputResponses?: Record<string, unknown> | undefined;
-  /** The live handler context; the codec binds the minted state to its method and caller. */
-  readonly serverCtx: ServerContext;
+  /** The facts a minted state is sealed to; see {@link RoundBind}. */
+  readonly roundBind: RoundBind;
 }
 
 /** One embedded form-mode confirmation, keyed within the call. */
@@ -103,9 +113,9 @@ export interface PendingInput {
  * HMAC key for the requestState codec. Read once from
  * `FS_REQUEST_STATE_KEY` (UTF-8, must be >=32 bytes); a random
  * 32-byte key is generated at boot when the env var is unset or too short. A
- * per-process key is correct for stdio and the single-node HTTP leg (decision
- * record 11). A server restart invalidates in-flight tokens; the client
- * re-requests, which is fail-closed and safe.
+ * per-process key is correct for stdio and the single-node HTTP leg. A server
+ * restart invalidates in-flight tokens; the client re-requests, which is
+ * fail-closed and safe.
  */
 function configuredRequestStateKey(): Uint8Array | undefined {
   const env = process.env['FS_REQUEST_STATE_KEY'];
@@ -113,21 +123,64 @@ function configuredRequestStateKey(): Uint8Array | undefined {
     const bytes = Buffer.from(env, 'utf8');
     if (bytes.length >= 32) return bytes;
     Logger.warn(
-      `FS_REQUEST_STATE_KEY is ${String(bytes.length)} bytes; 32 are required. Falling back to a random per-boot key — in-flight input_required rounds will not survive a restart.`,
+      `FS_REQUEST_STATE_KEY is ${String(bytes.length)} bytes; 32 are required. Using a random key instead, so pending input_required rounds will not survive a restart.`,
     );
   }
   return undefined;
 }
 
 /**
+ * The authenticated principal a sealed round binds to: the token's user
+ * subject when the verifier stamps it into `authInfo.extra.sub` (a static API
+ * key has none), else the OAuth client id. `clientId` alone identifies the
+ * client, not the person: two users behind one client must not share
+ * confirmations.
+ */
+export function roundCallerOf(authInfo: AuthInfo | undefined): string | undefined {
+  const sub = authInfo?.extra?.['sub'];
+  if (typeof sub === 'string' && sub !== '') return sub;
+  return authInfo?.clientId;
+}
+
+/**
  * What a minted `requestState` is bound to: the JSON-RPC method of the
- * request that minted it and the authenticated caller (`ctx.http` is absent
- * on stdio, so the caller part is empty there and constant across rounds).
- * The SDK stores an HMAC tag of this value in the token and refuses an echo
- * whose context yields a different value.
+ * request that minted it and the authenticated caller — the user subject
+ * when the verifier provides one, else the HTTP client id (`ctx.http` is
+ * absent on stdio, so the caller part is empty there and constant across
+ * rounds). The SDK stores an HMAC tag of this value in the token and
+ * refuses an echo whose context yields a different value.
  */
 function requestStateBinding(ctx: ServerContext): string {
-  return `${ctx.mcpReq.method}\0${ctx.http?.authInfo?.clientId ?? ''}`;
+  return `${ctx.mcpReq.method}\0${roundCallerOf(ctx.http?.authInfo) ?? ''}`;
+}
+
+/**
+ * The Round bind: the two request facts a minted `requestState` is sealed to,
+ * and all of the request context a tool body sees. `caller` is the
+ * authenticated user's subject when the verifier stamps `authInfo.extra.sub`,
+ * else the OAuth client id; absent on stdio.
+ */
+export interface RoundBind {
+  readonly method: string;
+  readonly caller?: string | undefined;
+}
+
+/** The Round bind of a live request context. */
+export function roundBindOf(ctx: ServerContext): RoundBind {
+  const caller = roundCallerOf(ctx.http?.authInfo);
+  return { method: ctx.mcpReq.method, ...(caller === undefined ? {} : { caller }) };
+}
+
+/**
+ * Maps a Round bind back to the SDK context shape the codec's `bind` reads, so
+ * `requestStateBinding` yields the same value it would for the request itself.
+ */
+export function bindContextOf(bind: RoundBind): ServerContext {
+  // Only the fields `requestStateBinding` reads are present; the codec reads nothing else.
+  return {
+    mcpReq: { method: bind.method },
+    ...(bind.caller === undefined ? {} : { http: { authInfo: { clientId: bind.caller } } }),
+  } as unknown as ServerContext;
 }
 
 /**
@@ -139,6 +192,10 @@ function requestStateBinding(ctx: ServerContext): string {
 export const requestStateCodec: RequestStateCodec<PendingState> =
   createRequestStateCodec<PendingState>({
     key: configuredRequestStateKey() ?? randomBytes(32),
+    // An hour, not the SDK's ten minutes: a 1000-path delete mints one form per
+    // path, and an expired seal answers with a raw -32602 the model cannot
+    // read. Re-mints on reprompt/reissue restart the clock.
+    ttlSeconds: 3600,
     bind: requestStateBinding,
   });
 
@@ -177,7 +234,7 @@ function requestedSchemaFor(input: PendingInput): z.ZodObject {
 export async function buildInputRequired(
   pending: PendingState,
   inputs: readonly PendingInput[],
-  ctx: ServerContext,
+  bind: RoundBind,
 ): Promise<InputRequiredResult> {
   const inputRequests: Record<string, InputRequest> = {};
   for (const input of inputs) {
@@ -190,33 +247,31 @@ export async function buildInputRequired(
     {
       op: pending.op,
       paths: [...pending.paths].sort(),
-      ...(pending.deleteIdentities ? { deleteIdentities: pending.deleteIdentities } : {}),
+      ...(pending.identities ? { identities: pending.identities } : {}),
+      ...(pending.reprompted ? { reprompted: true as const } : {}),
       ...(pending.reissued ? { reissued: true as const } : {}),
     },
-    ctx,
+    bindContextOf(bind),
   );
   return inputRequired({ inputRequests, requestState });
 }
 
 /**
- * The shared read-state → `buildInputRequired` → mismatch-throw flow used by
- * every destructive-confirmation handler (delete, move, grant). No verified
- * state, OR a verified state belonging to a different `op` (e.g. a chained
- * call's grant round already resolved and this is now that same call's own
- * delete/move confirmation round), mints a fresh `input_required` for this
- * op. A retry whose verified state matches this op but not the pending path
- * set throws `FsError(INVALID_INPUT)` (R9) — uniformly surfaced as an
- * `isError` tool result by the handler's catch. Returns `undefined` on a
- * matching same-op retry so the caller proceeds.
+ * The read-state → `buildInputRequired` → mismatch-throw flow of the access
+ * grant (`define.ts` `precheckGrant`); delete, move, copy and create confirm
+ * through `confirmation.ts`. No verified state, OR a verified state belonging
+ * to a different `op`, mints a fresh `input_required` for this op. A retry
+ * whose verified state matches this op but not the pending path set throws
+ * `FsError(INVALID_INPUT)` (R9) — uniformly surfaced as an `isError` tool
+ * result by the handler's catch. Returns `undefined` on a matching same-op
+ * retry so the caller proceeds.
  *
- * One home for the R9 binding check means a future fix cannot miss two of three
- * sites. The caller passes the round's `PendingCtx` and supplies `buildInputs`
- * so only the prompt text varies.
+ * The caller passes the round's `PendingCtx` and supplies `buildInputs` so only
+ * the prompt text varies.
  */
 interface PendingRoundTripOpts {
   readonly op: PendingOp;
   readonly pending: readonly string[];
-  readonly deleteIdentities?: readonly PendingDeleteIdentity[];
   readonly buildInputs: (pending: readonly string[]) => readonly PendingInput[];
 }
 
@@ -227,8 +282,9 @@ interface PendingRoundTripOpts {
  */
 const NO_ELICITATION_HINT: Readonly<Record<PendingOp, string>> = {
   delete:
-    'Deleting a non-empty directory needs a confirmation this client cannot show. ' +
-    'Delete the entries inside it individually, or connect a client that declares the elicitation capability.',
+    'A recursive delete of a non-empty directory needs a confirmation this client cannot show. ' +
+    'Nothing in this call was deleted, including its other paths. ' +
+    ASK_PERSON_TO_DELETE,
   move:
     'Overwriting an existing destination needs a confirmation this client cannot show. ' +
     'Delete the destination first, or move to a path that does not exist yet.',
@@ -244,27 +300,36 @@ const NO_ELICITATION_HINT: Readonly<Record<PendingOp, string>> = {
 };
 
 /**
+ * Whether the client can answer an embedded form. `undefined` capabilities mean
+ * the connection cannot report them, NOT that the client has none: proceed and
+ * let the SDK decide, exactly as before this check existed.
+ */
+export function canElicit(capabilities: ClientCapabilities | undefined): boolean {
+  if (capabilities === undefined) return true;
+  const elicitation = capabilities.elicitation;
+  return (
+    elicitation !== undefined && (elicitation.form !== undefined || elicitation.url === undefined)
+  );
+}
+
+/**
  * Fail early, and legibly, when the client cannot answer an embedded form.
  * The SDK checks each `inputRequests` entry against the declared client
  * capabilities and rejects the whole call with `-32021` before anything reaches
  * the wire — a protocol error the model never sees. Throwing `FsError` here
  * instead lands in the tool executor's catch and reaches the model as an
  * `isError` result carrying the workaround.
- *
- * `undefined` capabilities mean the connection cannot report them, NOT that the
- * client has none: proceed and let the SDK decide, exactly as before this check
- * existed.
  */
-function assertCanElicit(op: PendingOp, capabilities: ClientCapabilities | undefined): void {
-  if (capabilities === undefined) return;
-  const elicitation = capabilities.elicitation;
-  if (
-    elicitation !== undefined &&
-    (elicitation.form !== undefined || elicitation.url === undefined)
-  ) {
-    return;
-  }
-  throw new FsError(ErrorCode.INVALID_INPUT, `${op}: ${NO_ELICITATION_HINT[op]}`);
+export function assertCanElicit(
+  op: PendingOp,
+  capabilities: ClientCapabilities | undefined,
+  pending: readonly string[] = [],
+): void {
+  if (canElicit(capabilities)) return;
+  // Delete's way forward is the person acting on a folder, so a batch must say which.
+  const named =
+    op === 'delete' && pending.length > 0 ? ` Applies to: ${joinRoster(pending, ', ')}.` : '';
+  throw new FsError(ErrorCode.INVALID_INPUT, `${op}: ${NO_ELICITATION_HINT[op]}${named}`);
 }
 
 export async function pendingRoundTrip(
@@ -282,13 +347,9 @@ export async function pendingRoundTrip(
   if (state?.op !== opts.op) {
     assertCanElicit(opts.op, ctx.clientCapabilities);
     return buildInputRequired(
-      {
-        op: opts.op,
-        paths: opts.pending,
-        ...(opts.deleteIdentities ? { deleteIdentities: opts.deleteIdentities } : {}),
-      },
+      { op: opts.op, paths: opts.pending },
       opts.buildInputs(opts.pending),
-      ctx.serverCtx,
+      ctx.roundBind,
     );
   }
   // Retry for THIS op (R9): the verified state must bind the same pending set.
@@ -306,7 +367,7 @@ export async function pendingRoundTrip(
     const dropped = new Set(ctx.droppedInputResponseKeys);
     const inputs = opts.buildInputs(opts.pending);
     if (inputs.some((input) => dropped.has(input.key))) {
-      return buildInputRequired({ ...state, reissued: true }, inputs, ctx.serverCtx);
+      return buildInputRequired({ ...state, reissued: true }, inputs, ctx.roundBind);
     }
   }
   return undefined;
@@ -315,8 +376,8 @@ export async function pendingRoundTrip(
 /**
  * Round-trip key for `pendingSorted[index]` — the single home of the
  * `confirm_${i}` convention. The build side mints it with the map index; the
- * read side re-derives it from the same sorted pending set the requestState
- * binds (R9), so a format change lands here once instead of at six call
+ * read side re-derives it from the index in the list the requestState
+ * SEALED (not the current pending set; see `confirmation.ts`), so a format change lands here once instead of at six call
  * sites.
  */
 export function confirmKey(index: number): string {
@@ -386,30 +447,13 @@ export function describeRefusal(
   key: string,
 ): string {
   if (ctx.droppedInputResponseKeys?.includes(key)) {
-    return 'answered in a shape this server cannot read (a wrapped result instead of the bare elicitation result), twice';
+    return 'answered twice in a shape this server cannot read: a wrapped result, not the bare elicitation result';
   }
   const view = inputResponse(ctx.inputResponses, key);
   if (view.kind !== 'elicit') return 'not answered';
   if (view.action === 'decline') return 'declined by the user';
-  if (view.action === 'cancel') return 'dismissed by the user';
+  if (view.action === 'cancel') return 'dismissed by the user; ask again if they still want it';
   return 'answered without a valid choice';
-}
-
-/**
- * How the caller answered one item of a sorted pending set: `'accepted'` for
- * `acceptChoice`, `'skipped'` for skip, otherwise the refusal's wording.
- */
-export function readPendingVerdict(
-  ctx: Pick<PendingCtx, 'inputResponses' | 'droppedInputResponseKeys'>,
-  pendingSorted: readonly string[],
-  item: string,
-  acceptChoice: string,
-): 'accepted' | 'skipped' | { refused: string } {
-  const key = confirmKey(pendingSorted.indexOf(item));
-  const choice = readAcceptedChoice(ctx.inputResponses, key);
-  if (choice === acceptChoice) return 'accepted';
-  if (choice === 'skip') return 'skipped';
-  return { refused: describeRefusal(ctx, key) };
 }
 
 /**

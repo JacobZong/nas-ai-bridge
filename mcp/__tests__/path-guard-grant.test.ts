@@ -1,9 +1,15 @@
 import assert from 'node:assert/strict';
+import { realpathSync } from 'node:fs';
+import type { PathLike } from 'node:fs';
+import fsPromises from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join, parse } from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
+import { setTimeout as sleep } from 'node:timers/promises';
 
 import { ErrorCode } from '../src/core/errors.ts';
+import { isUnsafeCwdPath } from '../src/core/path-discovery.ts';
 import { isSamePath } from '../src/core/path-utils.ts';
 import { PathGuard } from '../src/core/path.ts';
 import {
@@ -47,6 +53,15 @@ describe('PathGuard grant round-trip', () => {
     if (root) await cleanupTestRoot(root);
   });
 
+  it('a filesystem root as the allowed directory admits the paths under it', async () => {
+    // `/` and `c:\` end with their own separator, unlike every other root.
+    const guard = new PathGuard({ cliAllowedDirs: [parse(root).root] });
+    await guard.recomputeAllowedDirectories();
+    const file = await writeTestFile(root, 'file.txt', 'x');
+
+    assert.ok(isSamePath(await guard.validateExistingPath(file), realpathSync.native(file)));
+  });
+
   it('TC-PG-001: precheckAccess returns [] for a path already inside an allowed root', async () => {
     const guard = await makeGuard([root]);
     const inside = join(root, 'file.txt');
@@ -54,6 +69,30 @@ describe('PathGuard grant round-trip', () => {
     const grants = await guard.precheckAccess([inside]);
 
     assert.deepStrictEqual(grants, []);
+  });
+
+  it('confine-roots refuses a client root and a grant outside the startup roots', async () => {
+    const outside = await mkDir(createdDirs);
+    await withEnv({ FS_CONFINE_ROOTS: 'true' }, async () => {
+      const guard = new PathGuard({ cliAllowedDirs: [root] });
+      await guard.recomputeAllowedDirectories();
+      assert.equal(await guard.replaceWorkspaceRoots([outside]), 0);
+      assert.equal(guard.isInsideAllowed(join(outside, 'a.txt')), false);
+      assert.equal(await guard.applyGrant(outside), false);
+      await fsPromises.mkdir(join(root, 'sub'));
+      assert.equal(await guard.replaceWorkspaceRoots([join(root, 'sub')]), 1);
+      assert.equal(await guard.applyGrant(join(root, 'sub')), true);
+      assert.equal(guard.isInsideAllowed(join(root, 'other.txt')), true); // startup root not narrowed
+    });
+  });
+
+  it('confine-roots changes nothing with no startup root', async () => {
+    const outside = await mkDir(createdDirs);
+    await withEnv({ FS_CONFINE_ROOTS: 'true' }, async () => {
+      const guard = new PathGuard({ cliAllowedDirs: [] });
+      await guard.recomputeAllowedDirectories();
+      assert.equal(await guard.replaceWorkspaceRoots([outside]), 1);
+    });
   });
 
   it('TC-PG-002: within FS_ROOT_BOUNDARY, precheckAccess offers the ancestor and applyGrant extends access', async () => {
@@ -234,6 +273,84 @@ describe('PathGuard grant round-trip', () => {
     );
   });
 
+  it(
+    'TC-PG-019: the real spelling of a system dir is unsafe',
+    { skip: process.platform === 'win32' && 'Windows system dirs have no alias spelling' },
+    () => {
+      for (const dir of ['/etc', '/usr', '/bin', '/sbin']) {
+        let real: string;
+        try {
+          real = realpathSync.native(dir);
+        } catch {
+          continue;
+        }
+        assert.ok(isUnsafeCwdPath(real), `${real} (real spelling of ${dir}) must be unsafe`);
+      }
+    },
+  );
+
+  it('a folder holding a home credential folder is unsafe, its siblings are not', () => {
+    const home = homedir();
+    for (const sub of ['.config', '.config/gh', '.config/gcloud', '.azure', '.azure/x']) {
+      assert.ok(isUnsafeCwdPath(join(home, sub)), `${sub} must be unsafe`);
+    }
+    for (const sub of ['projects', '.config/myapp']) {
+      assert.strictEqual(isUnsafeCwdPath(join(home, sub)), false, `${sub} must stay grantable`);
+    }
+  });
+
+  it('app-data credential stores and browser profiles are unsafe, their siblings are not', () => {
+    const home = homedir();
+    for (const sub of [
+      'AppData',
+      'AppData/Roaming',
+      'AppData/Roaming/gcloud',
+      'AppData/Roaming/GitHub CLI',
+      'AppData/Roaming/terraform.d',
+      'AppData/Roaming/Mozilla/Firefox/Profiles/x',
+      'AppData/Local/Google/Chrome/User Data/Default',
+      'AppData/Local/Microsoft/Edge/User Data',
+      'Library',
+      'Library/Keychains',
+      'Library/Application Support/Google/Chrome/Default',
+      'Library/Application Support/Firefox',
+      '.config/google-chrome',
+      '.mozilla/firefox',
+    ]) {
+      assert.ok(isUnsafeCwdPath(join(home, sub)), `${sub} must be unsafe`);
+    }
+    for (const sub of [
+      'AppData/Local/Temp/project',
+      'AppData/Roaming/Code/User',
+      'Library/Caches/project',
+    ]) {
+      assert.strictEqual(isUnsafeCwdPath(join(home, sub)), false, `${sub} must stay grantable`);
+    }
+  });
+
+  it(
+    'container secret mounts are unsafe, their siblings are not',
+    { skip: process.platform === 'win32' && 'POSIX paths' },
+    () => {
+      for (const dir of ['/run', '/run/secrets', '/run/secrets/db', '/var/run/secrets/k8s']) {
+        assert.ok(isUnsafeCwdPath(dir), `${dir} must be unsafe`);
+      }
+      for (const dir of ['/run/user/1000/project', '/var/tmp/project']) {
+        assert.strictEqual(isUnsafeCwdPath(dir), false, `${dir} must stay grantable`);
+      }
+    },
+  );
+
+  it(
+    'Linux virtual and boot folders are unsafe',
+    { skip: process.platform === 'win32' && 'POSIX paths' },
+    () => {
+      for (const dir of ['/proc', '/proc/self', '/sys', '/dev', '/dev/shm', '/boot']) {
+        assert.ok(isUnsafeCwdPath(dir), `${dir} must be unsafe`);
+      }
+    },
+  );
+
   it('TC-PG-013: precheckAccess never offers an ancestor of home, a subtree of a system dir, or a secret subtree of home', async () => {
     delete process.env['FS_ROOT_BOUNDARY'];
     const guard = new PathGuard({ cliAllowedDirs: [root] });
@@ -334,6 +451,53 @@ describe('PathGuard grant round-trip', () => {
       assert.ok(containsPath(guard.getRoots(), missing), 'the granted directory is a root');
     });
   });
+
+  describe('roots hold', () => {
+    const settledWithin = async (p: Promise<void>, ms: number): Promise<boolean> =>
+      Promise.race([p.then(() => true), sleep(ms).then(() => false)]);
+
+    it('rootsSettled resolves at once with no hold', async () => {
+      const guard = await makeGuard([root]);
+      assert.strictEqual(await settledWithin(guard.rootsSettled(), 20), true);
+    });
+
+    it('rootsSettled waits for a hold, then resolves', async () => {
+      const guard = await makeGuard([root]);
+      let release!: () => void;
+      guard.holdUntil(new Promise<void>((resolve) => (release = resolve)));
+      const settled = guard.rootsSettled();
+      assert.strictEqual(await settledWithin(settled, 30), false);
+      release();
+      assert.strictEqual(await settledWithin(settled, 200), true);
+    });
+
+    it('a rejected hold releases without rejecting', async () => {
+      const guard = await makeGuard([root]);
+      guard.holdUntil(Promise.reject(new Error('roots/list failed')));
+      await guard.rootsSettled();
+    });
+
+    it('a hold that never settles releases after its timeout', async () => {
+      const guard = await makeGuard([root]);
+      guard.holdUntil(new Promise<void>(() => {}), 40);
+      const settled = guard.rootsSettled();
+      assert.strictEqual(await settledWithin(settled, 10), false);
+      assert.strictEqual(await settledWithin(settled, 500), true);
+    });
+
+    it('a second hold registered while the first is pending is waited for too', async () => {
+      const guard = await makeGuard([root]);
+      let releaseFirst!: () => void;
+      let releaseSecond!: () => void;
+      guard.holdUntil(new Promise<void>((resolve) => (releaseFirst = resolve)));
+      const settled = guard.rootsSettled();
+      guard.holdUntil(new Promise<void>((resolve) => (releaseSecond = resolve)));
+      releaseFirst();
+      assert.strictEqual(await settledWithin(settled, 30), false);
+      releaseSecond();
+      assert.strictEqual(await settledWithin(settled, 200), true);
+    });
+  });
 });
 
 describe('Write/Delete PathGuard', () => {
@@ -408,5 +572,95 @@ describe('Write/Delete PathGuard', () => {
     } finally {
       await cleanupTestRoot(outsideDir);
     }
+  });
+
+  it('validatePathForDelete refuses an existing entry whose realpath fails', async (t) => {
+    const target = await writeTestFile(root, 'stuck.txt', 'x');
+    // Reject for the target only: the guard also resolves the parent
+    // directory, which must keep working. The guard spells the request with a
+    // lowercased drive letter (normalizePath), the test root's realpath with
+    // an uppercase one — hence isSamePath, never raw equality.
+    const original = fsPromises.realpath.bind(fsPromises);
+    t.mock.method(fsPromises, 'realpath', (path: PathLike) =>
+      isSamePath(String(path), target)
+        ? Promise.reject(Object.assign(new Error('EACCES'), { code: 'EACCES' }))
+        : original(path),
+    );
+    syncBuiltinESMExports();
+    try {
+      await assert.rejects(
+        guard.validatePathForDelete(target),
+        fsErrorMatcher(ErrorCode.PERMISSION_DENIED, 'Cannot access path'),
+        'should refuse an existing entry that will not resolve',
+      );
+    } finally {
+      t.mock.restoreAll();
+      syncBuiltinESMExports();
+    }
+  });
+
+  it('validatePathForDelete treats an entry that vanished before realpath as missing', async (t) => {
+    const target = await writeTestFile(root, 'stuck.txt', 'x');
+    const original = fsPromises.realpath.bind(fsPromises);
+    t.mock.method(fsPromises, 'realpath', (path: PathLike) =>
+      isSamePath(String(path), target)
+        ? Promise.reject(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }))
+        : original(path),
+    );
+    syncBuiltinESMExports();
+    try {
+      await assert.doesNotReject(guard.validatePathForDelete(target));
+    } finally {
+      t.mock.restoreAll();
+      syncBuiltinESMExports();
+    }
+  });
+});
+
+describe('PathGuard.replaceWorkspaceRoots (ADR-018)', () => {
+  const created: string[] = [];
+  afterEach(async () => {
+    for (const d of created.splice(0)) await cleanupTestRoot(d);
+  });
+
+  it('refuses unsafe roots, revokes undeclared ones, never revokes access grants', async () => {
+    const [start, declared, approved] = [
+      await mkDir(created),
+      await mkDir(created),
+      await mkDir(created),
+    ];
+    const guard = new PathGuard({ cliAllowedDirs: [start] });
+    await guard.recomputeAllowedDirectories();
+    assert.equal(await guard.applyGrant(approved), true);
+
+    assert.equal(await guard.replaceWorkspaceRoots([declared, homedir()]), 1);
+    assert.ok(containsPath(guard.getAllowedDirectories(), declared));
+    assert.ok(!containsPath(guard.getAllowedDirectories(), homedir()));
+
+    assert.equal(await guard.replaceWorkspaceRoots([]), 0);
+    const allowed = guard.getAllowedDirectories();
+    assert.ok(!containsPath(allowed, declared), 'withdrawn declared root revoked');
+    assert.ok(containsPath(allowed, start), 'startup root kept');
+    assert.ok(containsPath(allowed, approved), 'access grant kept');
+
+    // A named access grant stays a user grant: a later omission never revokes it.
+    assert.equal(await guard.replaceWorkspaceRoots([approved]), 1);
+    assert.equal(await guard.replaceWorkspaceRoots([]), 0);
+    assert.ok(containsPath(guard.getAllowedDirectories(), approved));
+  });
+
+  it('a superseded answer that reaches the lock after a newer one applies nothing', async () => {
+    const old = await mkDir(created);
+    const guard = new PathGuard({ cliAllowedDirs: [] });
+    await guard.recomputeAllowedDirectories();
+    let seq = 1;
+    // A filters `old` (awaits) before taking the lock; B has nothing to filter,
+    // so B takes the lock first and A arrives after B has completed.
+    const a = guard.replaceWorkspaceRoots([old], () => seq === 1);
+    seq = 2;
+    const b = guard.replaceWorkspaceRoots([], () => seq === 2);
+    assert.equal(await b, 0);
+    assert.equal(await a, 0);
+    assert.ok(!containsPath(guard.getAllowedDirectories(), old));
   });
 });

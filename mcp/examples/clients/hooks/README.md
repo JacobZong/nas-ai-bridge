@@ -80,8 +80,9 @@ Each part maps to one piece of the MCP client API:
   `name`, `description` and `inputSchema` become an OpenAI `function` tool.
 - **Watching.** One
   `client.listen({ resourceSubscriptions: ['filesystem-mcp://file/<dir>'] })`
-  on the root directory. The server puts a recursive watch on it, so new
-  files and subdirectories are covered. Each change arrives as
+  on the root directory. On macOS and Windows, the server watches recursively,
+  so new files and subdirectories are covered; on Linux, directory subscriptions
+  report direct children only. Each change arrives as
   `notifications/resources/updated`, which names only the directory and never
   the file. Each one restarts a one-second quiet period, so a burst of saves
   is one turn.
@@ -98,7 +99,7 @@ Each part maps to one piece of the MCP client API:
   changed file matching either, renames included, is the model's own write
   and starts no turn. A file someone else changed while the turn ran gets its
   own turn right after.
-- **The gate.** A tool is gated when its `annotations.destructiveHint` is set,
+- **The gate.** A tool is gated when its `annotations.destructiveHint` is true,
   and previewed when its `inputSchema` has a `dryRun` property. No tool names
   are hardcoded. `--yes` skips only this gate.
 - **Server confirmations.** The client declares `elicitation: { form: {} }`

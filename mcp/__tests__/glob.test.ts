@@ -1,26 +1,60 @@
 import assert from 'node:assert/strict';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import fsPromises, { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { dirname, isAbsolute, join, relative } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 
-import { globEntries, type GlobEntriesOptions, isSafeGlobSyntax } from '../src/core/glob.ts';
-import { IS_WINDOWS } from '../src/core/path-utils.ts';
+import { IS_CASE_INSENSITIVE_FS, IS_WINDOWS } from '../src/core/path-utils.ts';
+import type { PathGuard } from '../src/core/path.ts';
+import { scan, type ScanOutcome } from '../src/core/scan.ts';
+import { isSafeGlobSyntax } from '../src/core/schema.ts';
 import {
   cleanupTestRoot,
   createTestClientPair,
   createTestRoot,
   firstTextBlock,
+  makeGuard,
   trySymlink,
 } from './helpers.ts';
 
+interface WalkTestOptions {
+  cwd: string;
+  pattern: string;
+  includeHidden?: boolean;
+  baseNameMatch?: boolean;
+  maxDepth?: number;
+  onlyFiles?: boolean;
+  skipIgnored?: boolean;
+  ignoreCeiling?: string;
+  pathGuard?: PathGuard;
+  signal?: AbortSignal;
+}
+
+async function runWalk(options: WalkTestOptions): Promise<ScanOutcome<string>> {
+  const pathGuard = options.pathGuard ?? (await makeGuard([options.ignoreCeiling ?? options.cwd]));
+  return scan(
+    { root: options.cwd },
+    {
+      pathGuard,
+      pattern: options.pattern,
+      baseNameMatch: options.baseNameMatch ?? false,
+      includeHidden: options.includeHidden ?? false,
+      includeIgnored: !(options.skipIgnored ?? false),
+      onlyFiles: options.onlyFiles ?? true,
+      ...(options.maxDepth !== undefined ? { maxDepth: options.maxDepth } : {}),
+      ...(options.signal ? { signal: options.signal } : {}),
+      concurrency: 4,
+    },
+    async (entry) => {
+      const rel = relative(options.cwd, entry.path).replaceAll('\\', '/');
+      return entry.type === 'directory' ? `${rel}/` : rel;
+    },
+  );
+}
+
 /** Walk and return root-relative POSIX paths, sorted, directories with a trailing `/`. */
-async function walk(options: GlobEntriesOptions): Promise<string[]> {
-  const out: string[] = [];
-  for await (const entry of globEntries(options)) {
-    const rel = relative(options.cwd, entry.path).replaceAll('\\', '/');
-    out.push(entry.dirent.isDirectory() ? `${rel}/` : rel);
-  }
-  return out.sort();
+async function walk(options: WalkTestOptions): Promise<string[]> {
+  return [...(await runWalk(options)).results].sort();
 }
 
 /**
@@ -47,32 +81,187 @@ async function withCollidingCwd(fn: (root: string) => Promise<void>): Promise<vo
   }
 }
 
-describe('globEntries', () => {
+describe('scan walk', () => {
   // fs.glob takes no signal, so a walk that yields nothing never reaches a
-  // per-entry abort check. The walk must stop itself and say why, never end as
-  // if it had swept the whole tree: move's protection walk reads "ended" as
-  // "nothing protected inside".
+  // per-entry abort check. The walk must stop itself and report timeout,
+  // never end as if it had swept the whole tree.
   for (const skipIgnored of [false, true]) {
-    it(`an aborted walk throws its reason instead of ending as complete (skipIgnored: ${String(skipIgnored)})`, async () => {
+    it(`an aborted walk stops as timeout instead of ending as complete (skipIgnored: ${String(skipIgnored)})`, async () => {
       const root = await createTestRoot();
       try {
         for (let i = 0; i < 20; i++)
           await mkdir(join(root, `d${String(i)}`, 'inner'), { recursive: true });
         const reason = new Error('deadline');
-        await assert.rejects(
-          walk({
-            cwd: root,
-            pattern: '**/*.nomatch',
-            skipIgnored,
-            signal: AbortSignal.abort(reason),
-          }),
-          (err: unknown) => err === reason,
-        );
+        const outcome = await runWalk({
+          cwd: root,
+          pattern: '**/*.nomatch',
+          skipIgnored,
+          signal: AbortSignal.abort(reason),
+        });
+        assert.strictEqual(outcome.stoppedReason, 'timeout');
+        assert.deepStrictEqual(outcome.results, []);
       } finally {
         await cleanupTestRoot(root);
       }
     });
   }
+
+  for (const skipIgnored of [false, true]) {
+    it(`a timed-out walk stops as timeout instead of ending as complete (skipIgnored: ${String(skipIgnored)})`, async () => {
+      const root = await createTestRoot();
+      try {
+        await mkdir(join(root, 'sub'), { recursive: true });
+        await writeFile(join(root, '.gitignore'), '*.log\n');
+        const timeoutErr = new DOMException('timed out', 'TimeoutError');
+        const outcome = await runWalk({
+          cwd: root,
+          pattern: '**/*.nomatch',
+          skipIgnored,
+          signal: AbortSignal.abort(timeoutErr),
+        });
+        assert.strictEqual(outcome.stoppedReason, 'timeout');
+        assert.deepStrictEqual(outcome.results, []);
+      } finally {
+        await cleanupTestRoot(root);
+      }
+    });
+  }
+
+  it('scan walk matches literal and wildcard segments case-insensitively on a case-insensitive filesystem', async () => {
+    const root = await createTestRoot();
+    try {
+      await writeFile(join(root, 'Upper.TXT'), 'x');
+      await mkdir(join(root, 'd'));
+      await writeFile(join(root, 'd', 'f01.txt'), 'x');
+      await mkdir(join(root, 'Node_Modules'));
+      await writeFile(join(root, 'Node_Modules', 'x.txt'), 'x');
+      if (IS_CASE_INSENSITIVE_FS) {
+        assert.deepStrictEqual(
+          await walk({ cwd: root, pattern: 'Upper.txt', baseNameMatch: true }),
+          ['Upper.TXT'],
+        );
+        assert.deepStrictEqual(await walk({ cwd: root, pattern: '**/F01.TXT' }), ['d/f01.txt']);
+        assert.deepStrictEqual(await walk({ cwd: root, pattern: 'D/f01.txt' }), ['d/f01.txt']);
+        const seen = await walk({ cwd: root, pattern: '**/*.txt', skipIgnored: true });
+        assert.ok(!seen.includes('Node_Modules/x.txt'), `saw ${seen.join(', ')}`);
+      } else {
+        assert.deepStrictEqual(
+          await walk({ cwd: root, pattern: 'Upper.txt', baseNameMatch: true }),
+          [],
+        );
+      }
+    } finally {
+      await cleanupTestRoot(root);
+    }
+  });
+
+  it('case folding leaves brace ranges and class contents alone', async () => {
+    const root = await createTestRoot();
+    try {
+      for (const name of ['b.TXT', 'AX', ']B', 'xB', 'cZ', '2A1_']) {
+        await writeFile(join(root, name), 'x');
+      }
+      if (IS_CASE_INSENSITIVE_FS) {
+        await writeFile(join(root, 'other.txt'), 'x');
+        assert.deepStrictEqual(await walk({ cwd: root, pattern: '{a..c}.txt' }), ['b.TXT']);
+        assert.deepStrictEqual(await walk({ cwd: root, pattern: '{a,b}x' }), ['AX']);
+        assert.deepStrictEqual(await walk({ cwd: root, pattern: '[]a]b' }), [']B']);
+        assert.deepStrictEqual(await walk({ cwd: root, pattern: '[!]a]b' }), ['xB']);
+        assert.deepStrictEqual(await walk({ cwd: root, pattern: '[a-c]z' }), ['cZ']);
+        assert.deepStrictEqual(await walk({ cwd: root, pattern: '{1..3}a1_' }), ['2A1_']);
+      } else {
+        for (const pattern of ['{a..c}.txt', '{a,b}x', '[]a]b', '[!]a]b', '[a-c]z', '{1..3}a1_']) {
+          assert.deepStrictEqual(await walk({ cwd: root, pattern }), [], pattern);
+        }
+      }
+    } finally {
+      await cleanupTestRoot(root);
+    }
+  });
+
+  it('an unmatched [ stays a literal bracket when the case is folded', async (t) => {
+    if (!IS_CASE_INSENSITIVE_FS) {
+      t.skip('case folding applies on a case-insensitive filesystem');
+      return;
+    }
+    const root = await createTestRoot();
+    try {
+      await writeFile(join(root, 'abc.txt'), 'x');
+      let named = true;
+      try {
+        await writeFile(join(root, '[ABC.TXT'), 'x');
+      } catch {
+        named = false;
+      }
+      assert.deepStrictEqual(
+        await walk({ cwd: root, pattern: '[abc.txt' }),
+        named ? ['[ABC.TXT'] : [],
+      );
+    } finally {
+      await cleanupTestRoot(root);
+    }
+  });
+
+  it('a folded pattern still follows a directory symlink named in its literal prefix', async (t) => {
+    const root = await createTestRoot();
+    try {
+      await mkdir(join(root, 'real'));
+      await writeFile(join(root, 'real', 'a.txt'), 'x');
+      const linked = await trySymlink(join(root, 'real'), join(root, 'alias'), () =>
+        t.diagnostic('symlink not permitted; case skipped'),
+      );
+      if (!linked) return;
+      assert.deepStrictEqual(await walk({ cwd: root, pattern: 'alias/*.txt' }), ['alias/a.txt']);
+      if (IS_CASE_INSENSITIVE_FS) {
+        // The prefix is spelled as on disk; only the wildcard part is folded.
+        assert.deepStrictEqual(await walk({ cwd: root, pattern: 'ALIAS/*.TXT' }), ['alias/a.txt']);
+      }
+    } finally {
+      await cleanupTestRoot(root);
+    }
+  });
+
+  it('default excludes fold only ASCII case, so a Kelvin-sign spelling of a name is not hidden', async (t) => {
+    if (!IS_CASE_INSENSITIVE_FS) {
+      t.skip('case folding applies on a case-insensitive filesystem');
+      return;
+    }
+    const root = await createTestRoot();
+    try {
+      // toLowerCase folds U+212A onto k, which would equate this name with `.svelte-kit`.
+      const kelvin = '.svelte-Kit';
+      try {
+        await mkdir(join(root, kelvin));
+      } catch (error) {
+        t.skip(`filesystem refused the name: ${String(error)}`);
+        return;
+      }
+      await writeFile(join(root, kelvin, 'x.txt'), 'x');
+      await mkdir(join(root, 'Node_Modules'));
+      await writeFile(join(root, 'Node_Modules', 'y.txt'), 'y');
+      assert.deepStrictEqual(
+        await walk({ cwd: root, pattern: '**/*.txt', skipIgnored: true, includeHidden: true }),
+        [`${kelvin}/x.txt`],
+      );
+    } finally {
+      await cleanupTestRoot(root);
+    }
+  });
+
+  it('a brace range matches its letters whatever the case of the filesystem', async () => {
+    const root = await createTestRoot();
+    try {
+      for (const name of ['a.txt', 'b.txt', 'c.txt', 'd.txt'])
+        await writeFile(join(root, name), 'x');
+      assert.deepStrictEqual(await walk({ cwd: root, pattern: '{a..c}.txt' }), [
+        'a.txt',
+        'b.txt',
+        'c.txt',
+      ]);
+    } finally {
+      await cleanupTestRoot(root);
+    }
+  });
 
   it('walks every subdirectory when the process cwd holds a same-named entry', async () => {
     await withCollidingCwd(async (root) => {
@@ -281,7 +470,6 @@ describe('globEntries', () => {
               includeHidden,
               baseNameMatch: true,
               onlyFiles: false,
-              suppressErrors: true,
             });
             const escaped = seen.filter((rel) => rel.startsWith('..') || isAbsolute(rel));
             assert.deepStrictEqual(escaped, [], `${pattern} (skipIgnored: ${String(skipIgnored)})`);
@@ -386,6 +574,44 @@ describe('globEntries', () => {
     });
   });
 
+  it('does not pre-walk or read .gitignore files inside gitignored directories', async () => {
+    const root = await createTestRoot();
+    try {
+      await writeFile(join(root, '.gitignore'), 'ignored_dir/\n');
+      await writeFile(join(root, 'keep.txt'), 'x');
+      for (let i = 0; i < 25; i++) {
+        const sub = join(root, 'ignored_dir', `d${String(i)}`, 'nested');
+        await mkdir(sub, { recursive: true });
+        await writeFile(join(sub, '.gitignore'), '!*\n');
+        await writeFile(join(sub, 'secret.txt'), 'x');
+      }
+
+      const controller = new AbortController();
+      let abortedChecks = 0;
+      Object.defineProperty(controller.signal, 'aborted', {
+        get() {
+          abortedChecks++;
+          return false;
+        },
+      });
+
+      const seen = await walk({
+        cwd: root,
+        pattern: '**/*',
+        skipIgnored: true,
+        onlyFiles: true,
+        signal: controller.signal,
+      });
+      assert.deepStrictEqual(seen, ['keep.txt']);
+      assert.ok(
+        abortedChecks < 15,
+        `expected ignored_dir subtree not to be walked, but signal.aborted was checked ${String(abortedChecks)} times`,
+      );
+    } finally {
+      await cleanupTestRoot(root);
+    }
+  });
+
   it('ignores a .gitignore that is a symlink or oversized', async (t) => {
     const root = await createTestRoot();
     const outside = await createTestRoot();
@@ -417,7 +643,7 @@ describe('globEntries', () => {
   });
 });
 
-describe('globEntries characterization', () => {
+describe('scan walk characterization', () => {
   const FILES = [
     'a.txt',
     'keep.log',
@@ -614,6 +840,46 @@ describe('globEntries characterization', () => {
       await walk({ cwd: plain, pattern: 'src/**', skipIgnored: true, includeHidden: true }),
       ['src/b.ts', 'src/deep/c.ts', 'src/deep/deeper/d.ts'],
     );
+  });
+
+  it('a pattern ending in a globstar finds dot entries with includeHidden', async () => {
+    const root = await createTestRoot();
+    try {
+      const files = [
+        '.h/hooks/.inner',
+        'a/hooks/.d/x.txt',
+        'a/hooks/.dot',
+        'a/hooks/n.txt',
+        'a/hooks/sub/.deep',
+      ];
+      for (const file of files) {
+        await mkdir(dirname(join(root, file)), { recursive: true });
+        await writeFile(join(root, file), 'x');
+      }
+      for (const pattern of ['**/hooks/**', '**/{hooks,lib}/**', '**/hooks/**/*']) {
+        assert.deepStrictEqual(
+          await walk({ cwd: root, pattern, skipIgnored: true, includeHidden: true }),
+          files,
+          pattern,
+        );
+      }
+      const wildcard = await walk({
+        cwd: root,
+        pattern: '*/hooks/**',
+        skipIgnored: true,
+        includeHidden: true,
+      });
+      assert.deepStrictEqual(
+        wildcard.filter((path) => path.startsWith('a/')),
+        files.slice(1),
+      );
+      assert.deepStrictEqual(
+        await walk({ cwd: root, pattern: '**/hooks/**', skipIgnored: true, includeHidden: false }),
+        ['a/hooks/n.txt'],
+      );
+    } finally {
+      await cleanupTestRoot(root);
+    }
   });
 
   it('a default-excluded name below a dot-directory is excluded too', async () => {
@@ -850,14 +1116,9 @@ describe('globEntries characterization', () => {
         await mkdir(dirname(join(root, file)), { recursive: true });
         await writeFile(join(root, file), 'x');
       }
-      const paths: string[] = [];
-      for await (const entry of globEntries({
-        cwd: root,
-        pattern: '**/*',
-        includeHidden: true,
-      })) {
-        paths.push(relative(root, entry.path).replaceAll('\\', '/'));
-      }
+      const paths = [
+        ...(await runWalk({ cwd: root, pattern: '**/*', includeHidden: true })).results,
+      ];
       assert.strictEqual(new Set(paths).size, paths.length);
       assert.deepStrictEqual(paths.sort(), [
         '.b.txt',
@@ -867,6 +1128,71 @@ describe('globEntries characterization', () => {
         'sub/.f.txt',
       ]);
     } finally {
+      await cleanupTestRoot(root);
+    }
+  });
+
+  for (const includeHidden of [false, true]) {
+    it(`scan probes each descended dir once, whatever the pattern (includeHidden: ${String(includeHidden)})`, async (t) => {
+      const root = await createTestRoot();
+      const reported: string[] = [];
+      const realOpendir = fsPromises.opendir;
+      t.mock.method(fsPromises, 'opendir', (path: string) => {
+        reported.push(path);
+        return realOpendir(path);
+      });
+      syncBuiltinESMExports();
+      try {
+        await mkdir(join(root, 'a', 'b'), { recursive: true });
+        await mkdir(join(root, 'c'));
+        await writeFile(join(root, 'a', 'b', 'f.ts'), 'x');
+        await writeFile(join(root, 'c', 'h.txt'), 'x');
+        const files = await walk({
+          cwd: root,
+          pattern: '*.ts',
+          baseNameMatch: true,
+          includeHidden,
+        });
+        assert.deepStrictEqual(files, ['a/b/f.ts']);
+        assert.strictEqual(new Set(reported).size, reported.length);
+        assert.deepStrictEqual(
+          reported.sort(),
+          [root, join(root, 'a'), join(root, 'a', 'b'), join(root, 'c')].sort(),
+        );
+      } finally {
+        t.mock.restoreAll();
+        syncBuiltinESMExports();
+        await cleanupTestRoot(root);
+      }
+    });
+  }
+
+  it('scan skips probing pruned dirs', async (t) => {
+    const root = await createTestRoot();
+    const reported = new Set<string>();
+    const realOpendir = fsPromises.opendir;
+    t.mock.method(fsPromises, 'opendir', (path: string) => {
+      reported.add(relative(root, path).replaceAll('\\', '/'));
+      return realOpendir(path);
+    });
+    syncBuiltinESMExports();
+    try {
+      for (const file of ['node_modules/x/y.ts', 'vault.key/k.txt', 'deep/1/2/z.ts']) {
+        await mkdir(dirname(join(root, file)), { recursive: true });
+        await writeFile(join(root, file), 'x');
+      }
+      await walk({
+        cwd: root,
+        pattern: '**/*',
+        skipIgnored: true,
+        pathGuard: await makeGuard([root]),
+        maxDepth: 1,
+      });
+      // deep/1 sits at the bound: the walk yields none of its contents.
+      assert.deepStrictEqual([...reported].sort(), ['', 'deep']);
+    } finally {
+      t.mock.restoreAll();
+      syncBuiltinESMExports();
       await cleanupTestRoot(root);
     }
   });

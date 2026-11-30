@@ -3,6 +3,7 @@ import { access, chmod, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 
+import { ErrorCode, FsError } from '../src/core/errors.ts';
 import { PathGuard } from '../src/core/path.ts';
 import {
   cleanupTestRoot,
@@ -32,7 +33,7 @@ describe('Data-loss guards', () => {
     if (root) await cleanupTestRoot(root);
   });
 
-  it('GUARD-001: a destination that appears during confirmation makes the whole move fail closed', async () => {
+  it('GUARD-001: a destination that appears during confirmation is asked about again', async () => {
     const srcA = await writeTestFile(root, 'g001/srcA.txt', 'A');
     const destA = await writeTestFile(root, 'g001/destA.txt', 'oldA');
     const srcB = await writeTestFile(root, 'g001/srcB.txt', 'B');
@@ -41,8 +42,8 @@ describe('Data-loss guards', () => {
     let calls = 0;
     const eh = await createElicitationClientPair([root], async () => {
       calls += 1;
-      // The second destination appears while the human is looking at the prompt.
-      await writeFile(destB, 'gap');
+      // The second destination appears while the human is looking at the first prompt.
+      if (calls === 1) await writeFile(destB, 'gap');
       return { action: 'accept' as const, content: { choice: 'overwrite' } };
     });
     try {
@@ -55,16 +56,11 @@ describe('Data-loss guards', () => {
           ],
         },
       });
-      assert.strictEqual(calls, 1, 'one confirmation round');
-      assert.strictEqual(result.isError, true, 'fails closed');
-      assert.match(
-        firstTextBlock(result).text ?? '',
-        /confirmation does not match the requested paths/,
-      );
-      assert.strictEqual(await readFile(destB, 'utf-8'), 'gap', 'destB is untouched');
-      assert.strictEqual(await readFile(destA, 'utf-8'), 'oldA', 'destA is untouched');
-      assert.strictEqual(await exists(srcA), true, 'srcA still exists');
-      assert.strictEqual(await exists(srcB), true, 'srcB still exists');
+      // One prompt per pending entry: destA, then destA and destB re-prompted together.
+      assert.strictEqual(calls, 3, 'asked once, then asked again about both');
+      assert.notStrictEqual(result.isError, true, firstTextBlock(result).text);
+      assert.strictEqual(await readFile(destA, 'utf-8'), 'A');
+      assert.strictEqual(await readFile(destB, 'utf-8'), 'B');
     } finally {
       await eh.close();
     }
@@ -90,7 +86,7 @@ describe('Data-loss guards', () => {
       assert.strictEqual(await readFile(d, 'utf-8'), 'one');
       assert.strictEqual(await exists(s1), true, 's1 still exists');
       assert.strictEqual(await exists(s2), true, 's2 still exists');
-      assert.match(JSON.stringify(result._meta), /already targets destination/);
+      assert.match(JSON.stringify(result._meta), /already targets/);
     } finally {
       await h.close();
     }
@@ -115,7 +111,7 @@ describe('Data-loss guards', () => {
       assert.strictEqual(await readFile(d, 'utf-8'), 'one');
       assert.strictEqual(await exists(s1), false, 's1 moved away');
       assert.strictEqual(await readFile(s2, 'utf-8'), 'two', 's2 untouched');
-      assert.match(JSON.stringify(result._meta), /already targets destination/);
+      assert.match(JSON.stringify(result._meta), /already targets/);
     } finally {
       await h.close();
     }
@@ -321,10 +317,23 @@ describe('Data-loss guards', () => {
         arguments: { paths: [parent, child], recursive: true },
       });
       assert.strictEqual(res.isError, true, firstTextBlock(res).text);
-      assert.match(JSON.stringify(res.structuredContent ?? res._meta), /inside, another path/);
+      assert.match(JSON.stringify(res.structuredContent ?? res._meta), /inside another path/);
       assert.strictEqual(await exists(child), true);
     } finally {
       await h.close();
     }
+  });
+
+  it('resolvePathOrRoot refers to list_roots tool when no roots configured', () => {
+    const guard = new PathGuard();
+    assert.throws(
+      () => guard.resolvePathOrRoot(undefined),
+      (err: unknown) => {
+        assert.ok(err instanceof FsError);
+        assert.strictEqual(err.code, ErrorCode.ACCESS_DENIED);
+        assert.strictEqual(err.message, 'No roots configured. Use list_roots or --allow-cwd.');
+        return true;
+      },
+    );
   });
 });

@@ -9,7 +9,6 @@ import { toNodeHandler } from '@modelcontextprotocol/node';
 import type { McpHttpHandler, ServerNotifier } from '@modelcontextprotocol/server';
 import {
   createMcpHandler,
-  DEFAULT_REQUEST_TIMEOUT_MSEC,
   isJsonContentType,
   ProtocolErrorCode,
 } from '@modelcontextprotocol/server';
@@ -20,24 +19,26 @@ import { createServer as createHttpServer } from 'node:http';
 import express from 'express';
 import type { Express, NextFunction, Request, Response } from 'express';
 
+import { getRootBoundary, parseEnvInt, parseTrueEnvFlag } from '../core/config.ts';
 import { formatUnknownErrorMessage } from '../core/errors.ts';
 import { Logger } from '../core/observability.ts';
-import { PathGuard } from '../core/path.ts';
-import type { ServerOptions } from '../core/path.ts';
-import { PageSnapshotStore, ResourceStore } from '../core/store.ts';
-import { getMaxInboundMessageBytes, parseEnvInt, parseTrueEnvFlag } from '../core/util.ts';
-import { createWatcherRegistry, type WatcherRegistry } from '../core/watcher-registry.ts';
-import { createServer } from '../server.ts';
+import type { PathGuard, ServerOptions } from '../core/path.ts';
+import { getMaxInboundMessageBytes, MIB } from '../core/util.ts';
+import type { WatcherRegistry } from '../core/watcher-registry.ts';
+import { createRuntimeState, createServer } from '../server.ts';
 import {
   assertHttpBindingPolicy,
   assertHttpHostPolicy,
   bearerAuthMiddleware,
   computeAllowedOriginHostnames,
   corsMiddleware,
+  createBodyBudget,
   createRateLimiter,
+  formatHttpHost,
   isLoopbackHttpHost,
   JSONRPC_SERVER_ERROR,
   protectedResourceUrl,
+  type RateLimiterMiddleware,
   resolveAllowedHosts,
   resolveTrustProxySetting,
   sendJsonRpcError,
@@ -47,7 +48,13 @@ import { jsonRpcRequestId, listenSubscriptionUris, prepareListenWatchers } from 
 
 // Must exceed the idle timeout of any proxy in front of this server, or the
 // proxy reuses connections the server already closed (intermittent 502s).
-const KEEPALIVE_TIMEOUT_MS = 5_000;
+// 65 s clears the 60 s default of AWS ALB and nginx.
+const KEEPALIVE_TIMEOUT_MS = 65_000;
+// A slow client's limit on sending headers; idle keep-alive time does not count.
+const HEADERS_TIMEOUT_MS = 10_000;
+// Time to receive a whole request: a max-size body (3 × FS_MAX_FILE_SIZE + 1 MiB)
+// must fit on a slow link. HEADERS_TIMEOUT_MS still guards slowloris.
+const REQUEST_RECEIVE_TIMEOUT_MS = 300_000;
 
 /** Body-parser rejections and anything else that reaches the end of the chain. */
 function errorHandlerMiddleware(
@@ -69,6 +76,15 @@ function errorHandlerMiddleware(
     );
     return;
   }
+  if (err.status === 415) {
+    sendJsonRpcError(
+      res,
+      415,
+      JSONRPC_SERVER_ERROR,
+      'Unsupported Media Type: Content-Type charset must be UTF-8',
+    );
+    return;
+  }
   if (err.status === 400) {
     sendJsonRpcError(res, 400, ProtocolErrorCode.ParseError, 'Invalid JSON in request body');
     return;
@@ -85,6 +101,7 @@ function setupExpressApp(
   sharedPathGuard: PathGuard,
   sharedRegistry: WatcherRegistry,
   notifier: ServerNotifier,
+  trustProxy: string | undefined,
 ): Express {
   const allowedOriginHostnames = computeAllowedOriginHostnames(process.env['FS_ALLOWED_ORIGINS']);
   // Read once here and passed down, like every other env-derived policy input:
@@ -106,7 +123,6 @@ function setupExpressApp(
     app.use(localhostOriginValidation());
   }
 
-  const trustProxy = resolveTrustProxySetting(process.env['FS_TRUST_PROXY']);
   if (trustProxy !== undefined) {
     app.set('trust proxy', trustProxy);
   }
@@ -122,7 +138,9 @@ function setupExpressApp(
   // Unconditional: the spec's rate-limit MUST is not scoped to authenticated
   // binds. A keyless bind is loopback-only, so the cap is looser, not absent.
   const rpm = parseEnvInt('FS_RATE_LIMIT_RPM', apiKey ? 120 : 6_000, 1, 100_000);
-  app.use('/mcp', createRateLimiter(rpm));
+  const rateLimiter = createRateLimiter(rpm);
+  app.use('/mcp', rateLimiter);
+  app.locals['rateLimiter'] = rateLimiter;
 
   if (apiKey && allowedHosts.length > 0) {
     const metadataHandler = (req: Request, res: Response): void => {
@@ -156,9 +174,12 @@ function setupExpressApp(
 
   app.use('/mcp', bearerAuthMiddleware(apiKey, allowedHosts.length > 0, publicUrl));
 
-  const resourceUpdateSink = (uri: string): void => {
-    notifier.resourceUpdated(uri);
-  };
+  const resourceUpdateSink = notifier.resourceUpdated.bind(notifier);
+
+  const bodyBudget = createBodyBudget(
+    Math.max(getMaxInboundMessageBytes(), 128 * MIB),
+    getMaxInboundMessageBytes(),
+  );
 
   // One bound for both transports, derived from the write tools' own limit
   // (getMaxInboundMessageBytes): a create the schema accepts must not be
@@ -169,7 +190,7 @@ function setupExpressApp(
   // parsedBody is supplied — which this route never does.
   const parseJson = express.json({ limit: `${String(getMaxInboundMessageBytes())}b` });
 
-  app.post('/mcp', parseJson, (req: Request, res: Response, next: NextFunction) => {
+  app.post('/mcp', bodyBudget, parseJson, (req: Request, res: Response, next: NextFunction) => {
     void (async () => {
       if (!isJsonContentType(req.headers['content-type'])) {
         sendJsonRpcError(
@@ -239,9 +260,9 @@ function setupExpressApp(
   });
 
   // Answer non-POST here rather than handing it to `modernNodeHandler`. The
-  // SDK's own 405 is byte-identical to this one, but it omits the `Allow`
-  // header RFC 9110 §15.5.6 requires and routes every routine GET probe through
-  // the handler's `onerror` — which this server logs at error level.
+  // SDK's own 405 has the same body and, since 2.4.0, an `Allow: POST` header,
+  // but it leaves out the OPTIONS this app answers and routes every routine GET
+  // probe through the handler's `onerror` — which this server logs at error level.
   app.all('/mcp', (_req: Request, res: Response) => {
     sendJsonRpcError(res, 405, JSONRPC_SERVER_ERROR, 'Method not allowed.', null, {
       Allow: 'POST, OPTIONS',
@@ -261,46 +282,50 @@ export async function startHttpServer(
   const httpHost = config.httpHost ?? '127.0.0.1';
   const { apiKey } = config;
   assertHttpBindingPolicy(httpHost, apiKey);
+  if (apiKey === undefined) {
+    Logger.warn(
+      '[HTTP] No API key set: any local user or process can call this server and approve its own access grants. Set FS_API_KEY, and use --root-boundary to limit grants.',
+    );
+  } else if (!isLoopbackHttpHost(httpHost) && getRootBoundary() === undefined) {
+    Logger.warn(
+      '[HTTP] Listening beyond loopback with no root boundary: any client holding the API key can approve its own access grants and add folders. Set --root-boundary to limit grants.',
+    );
+  }
   const allowedHosts = resolveAllowedHosts(httpHost, process.env['FS_ALLOWED_HOSTS']);
   assertHttpHostPolicy(
     httpHost,
     allowedHosts,
     parseTrueEnvFlag(process.env['FS_ALLOW_UNRESTRICTED_HOSTS'], 'FS_ALLOW_UNRESTRICTED_HOSTS'),
   );
+  // Validated with the other bind policy, before any server state exists.
+  const trustProxy = resolveTrustProxySetting(process.env['FS_TRUST_PROXY']);
 
-  const sharedRegistry = createWatcherRegistry();
-  // One store for the whole endpoint, same lifetime and same one-credential
-  // trust argument as the shared guard below: a result a tool externalized in
-  // one POST must survive to the follow-up resources/read, and the modern leg
-  // builds a fresh McpServer per request so a per-request store would discard
-  // it immediately.
-  // Fires only from a tool call, which is long after `modernHandler` below is
-  // constructed, so reading it from the closure is safe.
-  const sharedStore = new ResourceStore(() => {
-    modernHandler.notify.resourcesChanged();
+  // One state for the whole endpoint. The modern leg builds a fresh McpServer
+  // per request, so per-request state would discard every accepted access
+  // grant the moment the request ended (re-prompting on each subsequent call
+  // and leaving the listen-watcher path validating against a stale allowed
+  // set), and would drop a result a tool externalized in one POST before the
+  // follow-up resources/read. Grant scope is therefore the endpoint, not the
+  // connection: with FS_API_KEY set every caller presents the same key (one
+  // auth context by construction), and without it the bind is loopback-only.
+  // Split into per-auth-context state if this ever serves more than one
+  // credential.
+  // The store callback fires only from a tool call, which is long after
+  // `modernHandler` below is constructed, so reading it from the closure is safe.
+  const state = createRuntimeState(options, {
+    onResourcesChanged: () => {
+      modernHandler.notify.resourcesChanged();
+    },
   });
-  const sharedPageStore = new PageSnapshotStore();
-  // One guard for the whole endpoint. The modern leg builds a fresh McpServer
-  // per request, so a per-instance guard would discard every accepted access
-  // grant the moment the request ended — re-prompting on each subsequent call
-  // and leaving the listen-watcher path validating against a stale allowed set.
-  // Grant scope is therefore the endpoint, not the connection: with FS_API_KEY set
-  // every caller presents the same key (one auth context by construction), and
-  // without it the bind is loopback-only. Split into per-auth-context guards if
-  // this ever serves more than one credential.
-  const sharedPathGuard = new PathGuard(options);
-  await sharedPathGuard.recomputeAllowedDirectories();
+  await state.pathGuard.recomputeAllowedDirectories();
 
   const maxRequestBodySize = getMaxInboundMessageBytes();
 
   const modernHandler: McpHttpHandler = createMcpHandler(
     async ({ era }) => {
       const c = await createServer(options, {
-        watcherRegistry: sharedRegistry,
+        state,
         notifier: modernHandler.notify,
-        pathGuard: sharedPathGuard,
-        resourceStore: sharedStore,
-        pageStore: sharedPageStore,
         era,
         transport: 'http',
         cacheScope: apiKey ? 'private' : 'public',
@@ -335,15 +360,16 @@ export async function startHttpServer(
     apiKey,
     allowedHosts,
     modernNodeHandler,
-    sharedPathGuard,
-    sharedRegistry,
+    state.pathGuard,
+    state.watcherRegistry,
     modernHandler.notify,
+    trustProxy,
   );
 
   const httpServer = createHttpServer(app);
   httpServer.keepAliveTimeout = KEEPALIVE_TIMEOUT_MS;
-  httpServer.headersTimeout = KEEPALIVE_TIMEOUT_MS + 5_000;
-  httpServer.requestTimeout = DEFAULT_REQUEST_TIMEOUT_MSEC;
+  httpServer.headersTimeout = HEADERS_TIMEOUT_MS;
+  httpServer.requestTimeout = REQUEST_RECEIVE_TIMEOUT_MS;
 
   const onHttpServerError = (error: Error): void => {
     Logger.error('[HTTP] runtime server error', {
@@ -355,15 +381,26 @@ export async function startHttpServer(
   httpServer.on('error', onHttpServerError);
 
   const teardown = (): Promise<void> => {
-    sharedRegistry.destroy();
-    sharedPageStore.clear();
-    sharedStore.clear();
-    return modernHandler.close().catch((err: unknown) => {
-      Logger.error('[HTTP] Error closing handler:', formatUnknownErrorMessage(err));
-    });
+    const limiter = app.locals['rateLimiter'] as RateLimiterMiddleware | undefined;
+    limiter?.close();
+    // Abort in-flight exchanges first, so no tool call runs against disposed stores.
+    return modernHandler
+      .close()
+      .catch((err: unknown) => {
+        Logger.error('[HTTP] Error closing handler:', formatUnknownErrorMessage(err));
+      })
+      .finally(() => {
+        // A throw here would reject teardown and skip the real close below.
+        try {
+          state.dispose();
+        } catch (err: unknown) {
+          Logger.error('[HTTP] Error disposing server state:', formatUnknownErrorMessage(err));
+        }
+      });
   };
   const originalClose = httpServer.close.bind(httpServer);
   httpServer.close = function (callback?: (error?: Error) => void) {
+    httpServer.closeIdleConnections();
     void teardown().then(() => {
       originalClose(callback);
     });
@@ -379,7 +416,7 @@ export async function startHttpServer(
 
     httpServer.listen(port, httpHost, () => {
       httpServer.removeListener('error', onError);
-      Logger.info(`[HTTP] Server listening on http://${httpHost}:${port}`);
+      Logger.info(`[HTTP] Server listening on http://${formatHttpHost(httpHost)}:${port}`);
       resolve(httpServer);
     });
   });

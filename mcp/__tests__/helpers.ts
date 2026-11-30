@@ -29,11 +29,10 @@ import {
   isFsError,
   isNodeError,
 } from '../src/core/errors.ts';
+import type { GuardedFileSystem } from '../src/core/fs.ts';
 import { PathGuard, resolveAllowedDirectoriesState } from '../src/core/path.ts';
-import { PageSnapshotStore, ResourceStore } from '../src/core/store.ts';
-import { createWatcherRegistry } from '../src/core/watcher-registry.ts';
 import type { WatcherRegistry } from '../src/core/watcher-registry.ts';
-import { createServer } from '../src/server.ts';
+import { createRuntimeState, createServer } from '../src/server.ts';
 import type { FilesystemServerContext } from '../src/server.ts';
 import { ALL_TOOLS } from '../src/tools/index.ts';
 import { startHttpServer } from '../src/transport.ts';
@@ -82,10 +81,15 @@ export async function waitFor(condition: () => boolean, timeoutMs = 3000): Promi
   }
 }
 
-/** Resolve when `client` receives notifications/resources/updated for `uri`. Replaces any handler registered for the method. */
+/**
+ * Run `trigger` and resolve when `client` receives notifications/resources/updated for `uri`.
+ * The handler is registered before `trigger` runs, so an update that lands before it settles
+ * still counts. Replaces any handler registered for the method.
+ */
 export async function waitForResourceUpdate(
   client: Client,
   uri: string,
+  trigger: () => Promise<unknown>,
   timeoutMs = 5000,
 ): Promise<void> {
   const started = Date.now();
@@ -96,11 +100,29 @@ export async function waitForResourceUpdate(
     if (got === uri) arrived = true;
     else others.push(got);
   });
+  await trigger();
   await waitFor(() => arrived, timeoutMs);
   assert.ok(
     arrived,
     `no notifications/resources/updated for ${uri} within ${timeoutMs}ms ` +
       `(waited ${String(Date.now() - started)}ms; other URIs notified: ${others.length ? others.join(', ') : 'none'})`,
+  );
+}
+
+/**
+ * Assert each notification (`performance.now()` stamps, in order) came in its own debounce round.
+ * Rounds are always at least the 50 ms watcher debounce apart, and macOS FSEvents can split one
+ * write into two of them; a duplicated sink instead fires twice inside one round, under 1 ms
+ * apart. The stamps are taken on the client, where a stall can pull two rounds closer, so the
+ * floor sits well below the debounce. Only for a server in this process: a server process keeps
+ * sending while this one stalls, and its pipe then hands two rounds over at once.
+ */
+export function assertOneNotificationPerRound(arrivalsMs: readonly number[], what: string): void {
+  assert.ok(arrivalsMs.length > 0, `${what}: no notification arrived`);
+  const gaps = arrivalsMs.slice(1).map((at, i) => at - (arrivalsMs[i] ?? at));
+  assert.ok(
+    gaps.every((gap) => gap >= 10),
+    `${what}: notifications ${gaps.map((gap) => gap.toFixed(1)).join(', ')} ms apart, two in one debounce round`,
   );
 }
 
@@ -129,6 +151,16 @@ export function fsErrorMatcher(
  * FIFO, so hook-based restore re-applies a later block's pins over an earlier
  * block's restore (the two-block suite in security.test.ts pins this).
  */
+/** One-shot copy through the guard: plan, then execute. */
+export async function copyVia(
+  fs: GuardedFileSystem,
+  source: string,
+  destination: string,
+): Promise<void> {
+  const plan = await fs.planTransfer('copy', { source, destination });
+  await fs.executeTransfer(plan);
+}
+
 export async function withEnv<T>(
   vars: Record<string, string | undefined>,
   fn: () => T | Promise<T>,
@@ -164,7 +196,7 @@ export async function makeGuard(dirs: readonly string[]): Promise<PathGuard> {
 /** Create an MCP server context pointed at the given allowed dirs. */
 export async function createTestServer(
   allowedDirs: string[],
-  options: { readOnly?: boolean } = {},
+  options: { readOnly?: boolean; readOnlyDirs?: string[] } = {},
 ): Promise<FilesystemServerContext> {
   return createServer({ cliAllowedDirs: allowedDirs, ...options });
 }
@@ -178,7 +210,7 @@ export interface TestClientContext {
 /** Create an in-memory client-server linked pair (zero-mocking direct pairing). */
 export async function createTestClientPair(
   allowedDirs: string[],
-  options: { readOnly?: boolean } = {},
+  options: { readOnly?: boolean; readOnlyDirs?: string[] } = {},
 ): Promise<TestClientContext> {
   const serverCtx = await createTestServer(allowedDirs, options);
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
@@ -214,7 +246,7 @@ export type ElicitHandler = (request: ElicitRequest) => Promise<ElicitResult> | 
  * connects 2025-era instances only, which silently routed these flows through
  * the legacy shim — so this drives `createMcpHandler` through its fetch
  * function; the URL is never dialed. `legacy: 'reject'` plus the era assertion
- * below make a silent legacy fallback impossible. One `PathGuard` is shared
+ * below make a silent legacy fallback impossible. One runtime state is shared
  * across the per-request instances, like the production HTTP leg, so an
  * accepted access grant survives the request that accepted it.
  */
@@ -229,16 +261,12 @@ export async function createElicitationClientPair(
    */
   options: { noElicitation?: boolean } = {},
 ) {
-  const sharedRegistry = createWatcherRegistry();
-  const sharedPathGuard = new PathGuard({ cliAllowedDirs: allowedDirs });
-  await sharedPathGuard.recomputeAllowedDirectories();
+  const state = createRuntimeState({ cliAllowedDirs: allowedDirs });
+  await state.pathGuard.recomputeAllowedDirectories();
 
   const handler = createMcpHandler(
     async () => {
-      const serverCtx = await createServer(
-        { cliAllowedDirs: allowedDirs },
-        { watcherRegistry: sharedRegistry, pathGuard: sharedPathGuard },
-      );
+      const serverCtx = await createServer({ cliAllowedDirs: allowedDirs }, { state });
       return serverCtx.mcp;
     },
     { legacy: 'reject' },
@@ -271,7 +299,7 @@ export async function createElicitationClientPair(
     close: async () => {
       await client.close();
       await handler.close();
-      sharedRegistry.destroy();
+      state.dispose();
     },
   };
 }
@@ -289,8 +317,6 @@ export async function createTestHttpHarness(
   options: { legacy?: 'stateless' | 'reject' } = {},
 ): Promise<TestHttpContext> {
   const bus = new InMemoryServerEventBus();
-  const sharedRegistry = createWatcherRegistry();
-
   const notifier = {
     toolsChanged: () => {},
     promptsChanged: () => {},
@@ -299,25 +325,27 @@ export async function createTestHttpHarness(
       bus.publish({ kind: 'resource_updated', uri });
     },
   };
-  // One store for the whole harness, mirroring http.ts's sharedStore/
-  // sharedPageStore: createMcpHandler builds a fresh McpServer per request in
-  // both eras, so a per-request store would discard an externalized result
-  // before a follow-up resources/read (or a legacy request, which never
-  // shares an instance at all) could see it.
-  const sharedStore = new ResourceStore(() => {
-    notifier.resourcesChanged();
-  });
-  const sharedPageStore = new PageSnapshotStore();
+  // One state for the whole harness, mirroring http.ts: createMcpHandler
+  // builds a fresh McpServer per request in both eras, so a per-request store
+  // would discard an externalized result before a follow-up resources/read (or
+  // a legacy request, which never shares an instance at all) could see it.
+  const state = createRuntimeState(
+    { cliAllowedDirs: allowedDirs },
+    {
+      onResourcesChanged: () => {
+        notifier.resourcesChanged();
+      },
+    },
+  );
+  await state.pathGuard.recomputeAllowedDirectories();
   const handler = createMcpHandler(
     async ({ era }) => {
       const serverCtx = await createServer(
         { cliAllowedDirs: allowedDirs },
         {
-          watcherRegistry: sharedRegistry,
+          state,
           notifier,
           era,
-          resourceStore: sharedStore,
-          pageStore: sharedPageStore,
           // As http.ts passes it: a guard that started refusing on HTTP fails here.
           transport: 'http',
         },
@@ -341,11 +369,11 @@ export async function createTestHttpHarness(
   return {
     client,
     handler,
-    registry: sharedRegistry,
+    registry: state.watcherRegistry,
     close: async () => {
       await client.close();
       await handler.close();
-      sharedRegistry.destroy();
+      state.dispose();
     },
   };
 }

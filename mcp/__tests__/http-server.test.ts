@@ -2,13 +2,16 @@ import { ProtocolErrorCode } from '@modelcontextprotocol/server';
 
 import assert from 'node:assert/strict';
 import type { ClientRequest, OutgoingHttpHeaders, Server } from 'node:http';
-import { request } from 'node:http';
+import { Agent, request } from 'node:http';
 import { type AddressInfo } from 'node:net';
 import { join } from 'node:path';
 import { json } from 'node:stream/consumers';
 import { after, afterEach, before, beforeEach, describe, it } from 'node:test';
+import { setTimeout as sleep } from 'node:timers/promises';
 
 import { MODERN_PROTOCOL_REVISION } from '../src/core/config.ts';
+import { Logger } from '../src/core/observability.ts';
+import { UndoJournal } from '../src/core/undo.ts';
 import { getMaxInboundMessageBytes, MIB } from '../src/core/util.ts';
 import { MAX_WATCHERS } from '../src/core/watcher-registry.ts';
 import { startHttpServer } from '../src/transport.ts';
@@ -75,6 +78,82 @@ describe('Real HTTP Server integration', () => {
     assert.strictEqual(body.status, 'ok');
   });
 
+  it('calls closeIdleConnections immediately when httpServer.close is invoked', async () => {
+    const srv = await startHttpServer(0, { cliAllowedDirs: [tmpDir] }, { apiKey: TEST_API_KEY });
+    let calledSync = false;
+    const orig = srv.closeIdleConnections.bind(srv);
+    srv.closeIdleConnections = () => {
+      calledSync = true;
+      return orig();
+    };
+    try {
+      srv.close();
+      assert.strictEqual(
+        calledSync,
+        true,
+        'closeIdleConnections must be called synchronously on close()',
+      );
+    } finally {
+      await new Promise<void>((resolve) => srv.close(() => resolve())).catch(() => {});
+    }
+  });
+
+  it('HTTP-LIFE-001: request receive timeout is 300 s, not the MCP request timeout', async () => {
+    const srv = await startHttpServer(0, { cliAllowedDirs: [tmpDir] }, { apiKey: TEST_API_KEY });
+    try {
+      assert.strictEqual(srv.requestTimeout, 300_000);
+      assert.strictEqual(srv.headersTimeout, 10_000);
+    } finally {
+      await srv[Symbol.asyncDispose]();
+    }
+  });
+
+  it('HTTP-LIFE-002: a throwing state cleanup still closes the server and logs', async (t) => {
+    const srv = await startHttpServer(0, { cliAllowedDirs: [tmpDir] }, { apiKey: TEST_API_KEY });
+    t.mock.method(UndoJournal.prototype, 'clear', () => {
+      throw new Error('clear failed');
+    });
+    const logged = t.mock.method(Logger, 'error', () => {});
+    await Promise.race([
+      srv[Symbol.asyncDispose](),
+      sleep(2000).then(() => assert.fail('close hung after a throwing state cleanup')),
+    ]);
+    assert.ok(
+      logged.mock.calls.some((c) => String(c.arguments[1]).includes('clear failed')),
+      'the cleanup error must be logged',
+    );
+  });
+
+  it('closes immediately on shutdown even with an idle keep-alive client connected', async () => {
+    const srv = await startHttpServer(0, { cliAllowedDirs: [tmpDir] }, { apiKey: TEST_API_KEY });
+    const srvPort = (srv.address() as AddressInfo).port;
+    const agent = new Agent({ keepAlive: true });
+    try {
+      const res = await new Promise<{ statusCode: number | undefined }>((resolve, reject) => {
+        const req = request(
+          new URL(`http://127.0.0.1:${srvPort}/healthz`),
+          { method: 'GET', agent },
+          (r) => {
+            r.resume();
+            r.on('end', () => resolve({ statusCode: r.statusCode }));
+          },
+        );
+        req.on('error', reject);
+        req.end();
+      });
+      assert.strictEqual(res.statusCode, 200);
+
+      const start = Date.now();
+      await new Promise<void>((resolve, reject) => {
+        srv.close((err) => (err ? reject(err) : resolve()));
+      });
+      const elapsed = Date.now() - start;
+      assert.ok(elapsed < 2000, `Expected server to close in <2s, took ${elapsed}ms`);
+    } finally {
+      agent.destroy();
+    }
+  });
+
   it('2. POST /mcp without Authorization -> 401', async () => {
     const r = await fetch(base, {
       method: 'POST',
@@ -116,6 +195,26 @@ describe('Real HTTP Server integration', () => {
       });
     });
   }
+
+  it('answers 415 for an unsupported charset', async () => {
+    const response = await fetch(base, {
+      method: 'POST',
+      headers: {
+        authorization: ['Bearer', TEST_API_KEY].join(' '),
+        'content-type': 'application/json; charset=latin1',
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' }),
+    });
+    assert.strictEqual(response.status, 415);
+    assert.deepStrictEqual(await response.json(), {
+      jsonrpc: '2.0',
+      id: null,
+      error: {
+        code: -32000,
+        message: 'Unsupported Media Type: Content-Type charset must be UTF-8',
+      },
+    });
+  });
 
   it('rejects an unframed empty JSON request before raw conversion', async () => {
     const result = await postWithoutEndingUpload(
@@ -352,7 +451,7 @@ describe('Real HTTP Server integration', () => {
     assert.strictEqual(body.id, 1);
     assert.strictEqual(body.error?.code, ProtocolErrorCode.InvalidParams);
     assert.ok(body.error?.message?.includes('watcher slots'));
-    assert.ok(body.error?.message?.includes('Reduce the resourceSubscriptions list'));
+    assert.ok(body.error?.message?.includes('Shorten the resourceSubscriptions list'));
   });
 
   async function requestWithHost(
@@ -478,6 +577,54 @@ describe('the api key travels as config, not env', () => {
   });
 });
 
+describe('keep-alive', () => {
+  let tmpDir: string;
+
+  before(async () => {
+    tmpDir = await createTestRoot();
+  });
+
+  after(async () => {
+    await cleanupTestRoot(tmpDir);
+  });
+
+  it('outlasts a 60 s proxy idle timeout and keeps the header limit', async () => {
+    const server = await startHttpServer(0, { cliAllowedDirs: [tmpDir] });
+    try {
+      assert.ok(server.keepAliveTimeout > 60_000);
+      assert.strictEqual(server.headersTimeout, 10_000);
+    } finally {
+      await server[Symbol.asyncDispose]();
+    }
+  });
+
+  // Slow on purpose: idle past the 10 s headersTimeout must not end the connection.
+  it('answers on a connection idle past the header limit', async () => {
+    const server = await startHttpServer(0, { cliAllowedDirs: [tmpDir] });
+    const agent = new Agent({ keepAlive: true, maxSockets: 1 });
+    const { port } = server.address() as AddressInfo;
+    const get = () =>
+      new Promise<{ status: number | undefined; reused: boolean }>((resolve, reject) => {
+        const req = request({ port, path: '/healthz', agent }, (res) => {
+          res.resume();
+          res.on('end', () => {
+            resolve({ status: res.statusCode, reused: req.reusedSocket });
+          });
+        });
+        req.on('error', reject);
+        req.end();
+      });
+    try {
+      assert.strictEqual((await get()).status, 200);
+      await sleep(11_000);
+      assert.deepStrictEqual(await get(), { status: 200, reused: true });
+    } finally {
+      agent.destroy();
+      await server[Symbol.asyncDispose]();
+    }
+  });
+});
+
 describe('rate limiting', () => {
   let tmpDir: string;
   let http: HttpTestContext;
@@ -538,6 +685,76 @@ describe('rate limiting', () => {
       },
     );
     assert.strictEqual(result.status, 429);
+  });
+
+  it('counts requests with a wrong token toward the limit', async () => {
+    const headers = {
+      'content-type': 'application/json',
+      Authorization: 'Bearer wrong-token-0123456789',
+    };
+    const post = () => fetch(base, { method: 'POST', headers, body: '{}' });
+    const r1 = await post();
+    const r2 = await post();
+    const r3 = await post();
+    await Promise.all([r1.text(), r2.text(), r3.text()]);
+    assert.strictEqual(r1.status, 401);
+    assert.strictEqual(r2.status, 401);
+    assert.strictEqual(r3.status, 429);
+  });
+});
+
+describe('FS_TRUST_PROXY wiring', () => {
+  let root: string;
+  let http: HttpTestContext;
+
+  beforeEach(async () => {
+    root = await createTestRoot();
+  });
+
+  afterEach(async () => {
+    await http.close();
+    await cleanupTestRoot(root);
+  });
+
+  const forwardedStatuses = async (): Promise<number[]> => {
+    const statuses: number[] = [];
+    for (const ip of ['203.0.113.1', '203.0.113.2']) {
+      const response = await fetch(http.base, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          Authorization: `Bearer ${TEST_API_KEY}`,
+          'X-Forwarded-For': ip,
+        },
+        body: '{}',
+      });
+      await response.text();
+      statuses.push(response.status);
+    }
+    return statuses;
+  };
+
+  it('FS_TRUST_PROXY naming the peer gives each forwarded client its own limit', async () => {
+    // The test client on 127.0.0.1 plays the proxy.
+    http = await bootHttpTest([root], { FS_RATE_LIMIT_RPM: '1', FS_TRUST_PROXY: 'loopback' });
+    const statuses = await forwardedStatuses();
+    assert.ok(!statuses.includes(429), `statuses: ${statuses.join(',')}`);
+    // Each client spent its own single request, so the limiter ran for both.
+    assert.deepStrictEqual(await forwardedStatuses(), [429, 429]);
+  });
+
+  it('FS_TRUST_PROXY ignores a forged header from a peer that is not the proxy', async () => {
+    // GHSA-f423-gwmw-6wwh: a direct client must not pick its own bucket.
+    http = await bootHttpTest([root], { FS_RATE_LIMIT_RPM: '1', FS_TRUST_PROXY: '10.9.9.9' });
+    const statuses = await forwardedStatuses();
+    assert.strictEqual(statuses[1], 429, `statuses: ${statuses.join(',')}`);
+  });
+
+  it('without FS_TRUST_PROXY the header is ignored', async () => {
+    // Empty, not omitted: bootHttpTest leaves a value the process inherited in place.
+    http = await bootHttpTest([root], { FS_RATE_LIMIT_RPM: '1', FS_TRUST_PROXY: '' });
+    const statuses = await forwardedStatuses();
+    assert.strictEqual(statuses[1], 429);
   });
 });
 
@@ -681,6 +898,69 @@ describe('the request body limit follows FS_MAX_FILE_SIZE', () => {
       assert.notStrictEqual(result.isError, true, JSON.stringify(result.content));
     } finally {
       await client.close();
+    }
+  });
+});
+
+describe('the HTTP server bounds request bytes in flight', () => {
+  let tmpDir: string;
+  let http: HttpTestContext;
+
+  before(async () => {
+    tmpDir = await createTestRoot();
+    // 27 MiB gives a body limit of 3 * 27 + 1 = 82 MiB (near 80 MiB),
+    // and a budget of Math.max(82 MiB, 128 MiB) = 128 MiB.
+    http = await bootHttpTest([tmpDir], { FS_MAX_FILE_SIZE: String(27 * MIB) });
+  });
+
+  after(async () => {
+    await http.close();
+    await cleanupTestRoot(tmpDir);
+  });
+
+  it('refuses further large uploads with 503 when the in-flight budget is exceeded', async () => {
+    const headers: OutgoingHttpHeaders = {
+      'content-type': 'application/json',
+      Authorization: `Bearer ${TEST_API_KEY}`,
+      'content-length': String(50 * MIB),
+    };
+
+    let req1: ClientRequest | undefined;
+    let req2: ClientRequest | undefined;
+
+    try {
+      // Open two uploads holding 50 MiB each (100 MiB <= 128 MiB budget).
+      req1 = await new Promise<ClientRequest>((resolve) => {
+        const r = request(http.base, { method: 'POST', headers });
+        r.on('error', () => {});
+        r.flushHeaders();
+        r.write('{', () => resolve(r));
+      });
+
+      req2 = await new Promise<ClientRequest>((resolve) => {
+        const r = request(http.base, { method: 'POST', headers });
+        r.on('error', () => {});
+        r.flushHeaders();
+        r.write('{', () => resolve(r));
+      });
+
+      // Third upload of 50 MiB (100 + 50 = 150 MiB > 128 MiB budget) gets 503 immediately.
+      const result = await postWithoutEndingUpload(http.base, headers, (req) => {
+        req.flushHeaders();
+        req.write('{');
+      });
+
+      assert.strictEqual(result.status, 503);
+      const body = result.body as { jsonrpc?: string; error?: { code?: number; message?: string } };
+      assert.strictEqual(body.jsonrpc, '2.0');
+      assert.strictEqual(body.error?.code, -32000);
+      assert.strictEqual(
+        body.error?.message,
+        'Server busy: too many request bytes in flight. Retry shortly.',
+      );
+    } finally {
+      req1?.destroy();
+      req2?.destroy();
     }
   });
 });

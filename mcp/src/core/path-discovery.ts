@@ -1,4 +1,5 @@
-import { realpath, stat } from 'node:fs/promises';
+import { realpathSync } from 'node:fs';
+import { lstat, realpath, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join, parse } from 'node:path';
 
@@ -34,14 +35,14 @@ export async function resolveConfiguredDirs(
       if (s.isDirectory()) {
         result.push(opts.resolveReal ? normalizePath(await realpath(normalized)) : normalized);
       } else {
-        Logger.warn(`Path configured in ${envVar} is not a directory: ${rawPath}`);
+        Logger.warn(`Path in ${envVar} is not a directory: ${rawPath}`);
       }
     } catch (error) {
       if (opts.allowMissing) {
         result.push(normalized);
       } else {
         Logger.warn(
-          `Path configured in ${envVar} is invalid or does not exist: ${rawPath} (${formatUnknownErrorMessage(error)})`,
+          `Path in ${envVar} does not exist or is invalid: ${rawPath} (${formatUnknownErrorMessage(error)})`,
         );
       }
     }
@@ -56,13 +57,90 @@ export async function resolveConfiguredDirs(
 // Per platform on purpose: on POSIX `normalizePath('C:\\Windows')` resolves
 // against the cwd, so a cross-platform list would make the cwd itself
 // "contain a system dir" and refuse --allow-cwd.
-const UNSAFE_SYSTEM_DIRS = IS_WINDOWS
-  ? ['C:\\Windows', 'C:\\Program Files', 'C:\\Program Files (x86)', 'C:\\ProgramData']
-  : ['/usr', '/etc', '/bin', '/sbin', '/System'];
+// Each entry also counts by its real spelling: on macOS /etc is /private/etc.
+function getWindowsSystemDirs(): string[] {
+  const dirs = new Set<string>();
+  const addIfSet = (envVar: string) => {
+    const val = process.env[envVar];
+    if (val && val.trim().length > 0) dirs.add(val.trim());
+  };
+  addIfSet('SystemRoot');
+  addIfSet('ProgramFiles');
+  addIfSet('ProgramFiles(x86)');
+  addIfSet('ProgramData');
+  dirs.add('C:\\Windows');
+  dirs.add('C:\\Program Files');
+  dirs.add('C:\\Program Files (x86)');
+  dirs.add('C:\\ProgramData');
+  return [...dirs];
+}
 
-// Subtrees of home that hold credentials. Home itself and its other
-// subdirectories stay grantable: projects live there.
-const UNSAFE_HOME_SUBDIRS = ['.ssh', '.aws', '.gnupg', '.kube', '.docker', '.config/gcloud'];
+let cachedSystemDirs: { key: string; dirs: string[] } | undefined;
+
+export function getUnsafeSystemDirs(): string[] {
+  const raw = IS_WINDOWS
+    ? getWindowsSystemDirs()
+    : [
+        '/usr',
+        '/etc',
+        '/bin',
+        '/sbin',
+        '/System',
+        '/proc',
+        '/sys',
+        '/dev',
+        '/boot',
+        // Where Docker and Kubernetes mount a container's secrets.
+        '/run/secrets',
+        '/var/run/secrets',
+      ];
+  const key = raw.join(';');
+  if (cachedSystemDirs?.key === key) {
+    return cachedSystemDirs.dirs;
+  }
+  const resolved = withRealSpellings(raw);
+  cachedSystemDirs = { key, dirs: resolved };
+  return resolved;
+}
+
+function withRealSpellings(dirs: readonly string[]): string[] {
+  const all = [...dirs];
+  for (const dir of dirs) {
+    try {
+      const real = realpathSync.native(dir);
+      if (!isSamePath(normalizePath(real), normalizePath(dir))) all.push(real);
+    } catch {
+      // A system dir missing on this platform has no other spelling.
+    }
+  }
+  return all;
+}
+
+// Subtrees of home that hold credentials. Home itself is refused in
+// `isUnsafeCwdPath`; its other subdirectories stay grantable: projects live there.
+const UNSAFE_HOME_SUBDIRS = [
+  '.ssh',
+  '.aws',
+  '.gnupg',
+  '.kube',
+  '.docker',
+  '.config/gcloud',
+  '.config/gh',
+  '.azure',
+  // The same tools' credential folders on Windows, and the macOS keychains.
+  'AppData/Roaming/gcloud',
+  'AppData/Roaming/GitHub CLI',
+  'AppData/Roaming/terraform.d',
+  'Library/Keychains',
+  // Browser profiles: cookies, saved logins, history.
+  'AppData/Local/Google/Chrome/User Data',
+  'AppData/Local/Microsoft/Edge/User Data',
+  'AppData/Roaming/Mozilla/Firefox',
+  'Library/Application Support/Google/Chrome',
+  'Library/Application Support/Firefox',
+  '.config/google-chrome',
+  '.mozilla',
+];
 
 export function isUnsafeCwdPath(normalizedCwd: string): boolean {
   const candidate = normalizePath(normalizedCwd);
@@ -71,7 +149,7 @@ export function isUnsafeCwdPath(normalizedCwd: string): boolean {
   const home = normalizePath(homedir());
   if (isSamePath(candidate, parse(candidate).root)) return true;
   if (isPathInsideDirectory(candidate, home)) return true;
-  for (const dir of UNSAFE_SYSTEM_DIRS) {
+  for (const dir of getUnsafeSystemDirs()) {
     const system = normalizePath(dir);
     if (isPathInsideDirectory(candidate, system)) return true;
     if (isPathInsideDirectory(system, candidate)) return true;
@@ -79,7 +157,10 @@ export function isUnsafeCwdPath(normalizedCwd: string): boolean {
 
   // 2. Credential subtrees of home.
   for (const sub of UNSAFE_HOME_SUBDIRS) {
-    if (isPathInsideDirectory(normalizePath(join(home, sub)), candidate)) return true;
+    const secrets = normalizePath(join(home, sub));
+    if (isPathInsideDirectory(secrets, candidate) || isPathInsideDirectory(candidate, secrets)) {
+      return true;
+    }
   }
   return false;
 }
@@ -89,6 +170,7 @@ const MAX_PROJECT_ROOT_WALK_DEPTH = 32;
 export async function findProjectRoot(startDir: string, ceiling: string[]): Promise<string> {
   const normCeiling = ceiling.map(normalizePath);
   let current = normalizePath(startDir);
+  const relevantCeilings = normCeiling.filter((c) => isPathInsideDirectory(c, current));
   let depth = 0;
 
   for (;;) {
@@ -100,7 +182,8 @@ export async function findProjectRoot(startDir: string, ceiling: string[]): Prom
     for (const marker of markers) {
       const markerPath = join(current, marker);
       try {
-        const s = await stat(markerPath);
+        // lstat: a marker linked to a share must not be opened at startup.
+        const s = await lstat(markerPath);
         if (s.isDirectory() || s.isFile()) {
           return current;
         }
@@ -117,8 +200,8 @@ export async function findProjectRoot(startDir: string, ceiling: string[]): Prom
       break;
     }
 
-    // Check if the parent is still within the ceiling
-    if (!isPathWithinDirectories(parent, normCeiling)) {
+    // Check if the parent is still within any applicable ceiling
+    if (relevantCeilings.length > 0 && !isPathWithinDirectories(parent, relevantCeilings)) {
       break;
     }
 

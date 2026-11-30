@@ -6,7 +6,7 @@
 // PathGuard.isSensitive, which delegates here.
 import { normalize, posix, sep } from 'node:path';
 
-import { cli } from './config.ts';
+import { cli, getAllowSensitive } from './config.ts';
 import {
   CHAR_COLON,
   IS_WINDOWS,
@@ -14,7 +14,7 @@ import {
   toPosixPath,
   trimTrailingDotsAndSpaces,
 } from './path-utils.ts';
-import { escapeRegExp, parseTrueEnvFlag } from './util.ts';
+import { escapeRegExp } from './util.ts';
 
 function normalizeForMatch(input: string): string {
   // Always lowercase for case-insensitive denylist matching on all platforms.
@@ -283,24 +283,53 @@ function stripAlternateDataStreams(filePath: string): string {
 const DEFAULT_SENSITIVE_PATTERNS = [
   '.env',
   '.env.*',
+  '.envrc',
+  '.htpasswd',
   '.npmrc',
   '.pypirc',
   '.netrc',
   '_netrc',
   '.git-credentials',
   '.pgpass',
-  '.aws/credentials',
-  '.aws/config',
+  '.ssh/**',
+  '.gnupg/**',
+  '.aws/**',
+  '.kube/**',
+  '.vault-token',
+  '.terraform.d/credentials*',
+  '.cargo/credentials*',
   '.docker/config.json',
-  '.kube/config',
+  '.dockercfg',
+  '.s3cfg',
   'application_default_credentials.json',
   '.mcpregistry_*_token',
+  '.git/config',
+  '.git/modules/**/config',
+  '.yarnrc.yml',
+  '.config/gh/hosts.yml',
+  '.azure/**',
+  '.config/gcloud/**',
+  // Where gcloud, gh and Terraform keep the same credentials on Windows.
+  'AppData/Roaming/gcloud/**',
+  'AppData/Roaming/GitHub CLI/hosts.yml',
+  'AppData/Roaming/terraform.d/credentials*',
+  '*.tfstate',
+  '*.tfstate.*',
+  '*.tfvars',
+  '*.tfvars.json',
+  '.dev.vars',
+  '.dev.vars.*',
+  '.my.cnf',
   '*.pem',
   '*.key',
   '*.p12',
   '*.pfx',
   '*.crt',
   '*.cer',
+  '*.ppk',
+  '*.jks',
+  '*.keystore',
+  '*.p8',
   '*id_rsa*',
   '*id_dsa*',
   '*id_ecdsa*',
@@ -352,8 +381,7 @@ function splitPatternList(value: string): string[] {
 }
 
 function buildDenyTiers(): { builtin: readonly string[]; operator: readonly string[] } {
-  const allowSensitive =
-    cli.allowSensitive ?? parseTrueEnvFlag(process.env['FS_ALLOW_SENSITIVE'], 'FS_ALLOW_SENSITIVE');
+  const allowSensitive = getAllowSensitive();
   const envDenylist = process.env['FS_DENYLIST']
     ? splitPatternList(process.env['FS_DENYLIST'])
     : [];
@@ -392,6 +420,8 @@ export function describeSensitivePolicy(): {
 
 const EMPTY_PATTERN_SET: CompiledPatternSet = toPatternSet([]);
 
+const MAX_REMEMBERED_VERDICTS = 4096;
+
 export class SensitiveMatcher {
   private readonly builtin: CompiledPatternSet;
   private readonly operator: CompiledPatternSet;
@@ -413,7 +443,24 @@ export class SensitiveMatcher {
     }
   }
 
+  /**
+   * Verdicts by path as asked. The patterns never change after construction,
+   * and one validation asks about the same spelling several times (requested,
+   * normalized, resolved), which was a quarter of a large search's CPU time.
+   */
+  private readonly verdicts = new Map<string, boolean>();
+
   isSensitive(filePath: string): boolean {
+    const known = this.verdicts.get(filePath);
+    if (known !== undefined) return known;
+    const verdict = this.judge(filePath);
+    // Emptied when full: a walk asks again within a few entries, not thousands.
+    if (this.verdicts.size >= MAX_REMEMBERED_VERDICTS) this.verdicts.clear();
+    this.verdicts.set(filePath, verdict);
+    return verdict;
+  }
+
+  private judge(filePath: string): boolean {
     const pathToCheck = IS_WINDOWS ? stripAlternateDataStreams(filePath) : filePath;
     const rawPath = normalizeForMatch(pathToCheck);
     const foldedPath = foldForMatch(rawPath);

@@ -22,6 +22,7 @@ on:
 permissions:
   contents: write
   packages: write
+  issues: write # open an issue when an upstream merge needs a human
 
 concurrency:
   group: sync-${{ github.ref }}
@@ -56,8 +57,24 @@ jobs:
           if [ "$latest" != "$current" ]; then
             if ! git subtree pull --prefix=mcp https://github.com/j0hanz/filesystem-mcp.git "refs/tags/$latest" \
                  -m "chore: merge upstream filesystem-mcp $latest into mcp/"; then
+              conflicts=$(git diff --name-only --diff-filter=U)
               git merge --abort || true
               echo "::error::Merge conflict with filesystem-mcp $latest. Nothing was published; merge by hand in a PR."
+              # One open issue per upstream tag, so a daily retry does not pile up duplicates.
+              title="Upstream filesystem-mcp $latest needs a manual merge"
+              if [ -z "$(gh issue list --state open --search "\"$title\" in:title" --json number -q '.[].number')" ]; then
+                {
+                  echo "The nightly sync could not merge \`$latest\` into \`mcp/\` (we are on \`$current\`). Nothing was published."
+                  echo
+                  echo "Conflicting files:"
+                  echo "$conflicts" | sed 's/^/- `/; s/$/`/'
+                  echo
+                  echo "Merge by hand in a PR: \`git subtree pull --prefix=mcp https://github.com/j0hanz/filesystem-mcp.git refs/tags/$latest\`, keep the fork patches (see README), run \`npm run check\` in \`mcp/\`, and update \`upstream/filesystem-mcp.version\`."
+                  echo
+                  echo "Run: $SOURCE_URL/actions/runs/$GITHUB_RUN_ID"
+                } > "$RUNNER_TEMP/issue.md"
+                gh issue create --title "$title" --body-file "$RUNNER_TEMP/issue.md"
+              fi
               exit 1
             fi
             echo "$latest" > upstream/filesystem-mcp.version

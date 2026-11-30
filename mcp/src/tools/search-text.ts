@@ -1,11 +1,12 @@
 import * as z from 'zod/v4';
 
-import { pageQueryKey, paginate } from '../core/cursor.ts';
-import { formatCount, pageTrailer, truncateProgressPattern, zeroMatchHint } from '../core/fmt.ts';
+import { formatCount, hiddenLine, truncateProgressPattern, zeroMatchHint } from '../core/fmt.ts';
 import type { ResultPaths } from '../core/path.ts';
+import type { ExcludedDirs, StoppedReason } from '../core/scan.ts';
 import {
   CursorSchema,
   defaultFalseBoolean,
+  ExcludeGlobs,
   IncludeHidden,
   IncludeIgnored,
   mapOptionalPath,
@@ -14,49 +15,54 @@ import {
   OptionalPath,
   SafeGlobPattern,
 } from '../core/schema.ts';
-import { resolveSearchScope, searchContent } from '../core/search.ts';
-import type { JsonResourceResult } from '../core/store.ts';
+import { searchContent } from '../core/search.ts';
 import { putJsonResource } from '../core/store.ts';
 import { DEFAULT_SEARCH_CONTENT_RESULTS, MAX_SEARCH_RESULTS } from '../core/util.ts';
 import { defineTool } from './define.ts';
+import { pagedScan } from './paged-scan.ts';
 
 // Type Definitions
 type SearchResultValue = Awaited<ReturnType<typeof searchContent>>;
 type SearchMatchPayload = SearchResultValue['matches'][number];
 /** The engine's own summary, plus the root the match paths are relative to. */
-type SearchContentPageMetadata = SearchResultValue['summary'] & { readonly root: string };
+type SearchContentPageMetadata = SearchResultValue['summary'] & {
+  readonly root: string;
+  /** Rides the snapshot: a cursor replay never reruns the scan. */
+  readonly namedFile: boolean;
+};
 
 const GrepInputSchema = z.strictObject({
   path: OptionalPath.describe(
-    'File to search, or directory to search under (default: the whole first allowed root). Naming a file searches that file alone: pattern is ignored and hidden/ignored filtering does not apply.',
+    'File or directory to search (default: the only root). A named file is searched alone: pattern, maxDepth, and hidden/ignored filtering do not apply. Result paths are relative to the root, not to path.',
   ),
   pattern: SafeGlobPattern.optional().describe(
-    'Glob to restrict search to specific file types (e.g. **/*.ts); default: all text files',
+    'Glob limiting which files are searched: *.ts matches names at any depth, src/**/*.ts matches paths relative to path. Default: all files.',
   ),
   searchPattern: nonBlankString('searchPattern')
     .max(10000)
     .describe(
-      'Exact literal text or RE2 regex pattern to search for in file contents. When isRegex=true, uses RE2 syntax (no lookahead, lookbehind, or backreferences). Cannot be empty or whitespace-only.',
+      'Text to find, literal unless isRegex is true. RE2 has no lookahead, lookbehind, or backreferences.',
     ),
-  isRegex: defaultFalseBoolean('Treat searchPattern as a regex (default: literal text match)'),
+  isRegex: defaultFalseBoolean('Treat searchPattern as an RE2 regex'),
   includeHidden: IncludeHidden,
+  exclude: ExcludeGlobs,
   includeIgnored: IncludeIgnored,
-  caseSensitive: defaultFalseBoolean('Enable case-sensitive matching (default: case-insensitive)'),
+  caseSensitive: defaultFalseBoolean(
+    'Match case exactly. replace_text matches case by default, so pass true to preview what it will replace.',
+  ),
   maxResults: z
     .uint32()
     .min(1)
     .max(MAX_SEARCH_RESULTS)
     .optional()
     .default(DEFAULT_SEARCH_CONTENT_RESULTS)
-    .describe('Maximum number of matching lines to return per page'),
+    .describe('Matching lines per page; context lines do not count. Later pages come via cursor.'),
   context: z
     .uint32()
     .max(10)
     .optional()
     .default(0)
-    .describe(
-      'Lines of context to return either side of each match, like grep -C (default: 0, max: 10)',
-    ),
+    .describe('Lines shown before and after each match, like grep -C.'),
   maxDepth: MaxDepth,
   cursor: CursorSchema,
 });
@@ -71,14 +77,15 @@ interface SearchOutput {
   skippedInaccessible?: number;
   skippedTooLarge?: number;
   skippedBinary?: number;
+  excludedDirs?: ExcludedDirs;
   truncated?: boolean;
-  stoppedReason?: 'maxResults' | 'timeout';
+  stoppedReason?: StoppedReason;
   resourceUri?: string;
   nextCursor?: string;
 }
 
-function matchRow(m: SearchMatchPayload): string {
-  return `${m.file}:${String(m.line)}: ${m.content}`;
+function matchRow(m: SearchMatchPayload, namedFile: boolean): string {
+  return `${namedFile ? '' : `${m.file}:`}${String(m.line)}: ${m.content}`;
 }
 
 /**
@@ -88,22 +95,29 @@ function matchRow(m: SearchMatchPayload): string {
  * and as a match when it is one. The maps iterate in line order without a
  * sort: matches arrive sorted, each window is contiguous, and setting an
  * existing key keeps its slot. Without context the rows are the bare match
- * lines, byte-identical to before the option existed.
+ * lines, byte-identical to before the option existed. A named file prints its
+ * path once, as a header, and its rows drop it.
  */
-function renderRows(matches: readonly SearchMatchPayload[], withContext: boolean): string[] {
-  if (!withContext) return matches.map(matchRow);
+function renderRows(
+  matches: readonly SearchMatchPayload[],
+  withContext: boolean,
+  namedFile: boolean,
+): string[] {
+  const [first] = matches;
+  const header = namedFile && first ? [`// ${first.file}`] : [];
+  if (!withContext) return [...header, ...matches.map((m) => matchRow(m, namedFile))];
   const byFile = new Map<string, Map<number, string>>();
   for (const m of matches) {
     const lines = byFile.get(m.file) ?? new Map<number, string>();
     byFile.set(m.file, lines);
     const setContext = (n: number, text: string): void => {
-      if (!lines.has(n)) lines.set(n, `${m.file}-${String(n)}- ${text}`);
+      if (!lines.has(n)) lines.set(n, `${namedFile ? '' : `${m.file}-`}${String(n)}- ${text}`);
     };
     const before = m.before ?? [];
     before.forEach((text, k) => {
       setContext(m.line - before.length + k, text);
     });
-    lines.set(m.line, matchRow(m));
+    lines.set(m.line, matchRow(m, namedFile));
     (m.after ?? []).forEach((text, k) => {
       setContext(m.line + 1 + k, text);
     });
@@ -117,7 +131,7 @@ function renderRows(matches: readonly SearchMatchPayload[], withContext: boolean
       prev = n;
     }
   }
-  return rows;
+  return [...header, ...rows];
 }
 
 function buildSearchMatchDetail(totalMatches: number, filesMatched: number): string {
@@ -143,6 +157,7 @@ function searchContentOutput(
     ...(metadata.skippedInaccessible ? { skippedInaccessible: metadata.skippedInaccessible } : {}),
     ...(metadata.skippedTooLarge ? { skippedTooLarge: metadata.skippedTooLarge } : {}),
     ...(metadata.skippedBinary ? { skippedBinary: metadata.skippedBinary } : {}),
+    ...(metadata.excludedDirs ? { excludedDirs: metadata.excludedDirs } : {}),
     ...(resourceUri !== undefined ? { resourceUri } : {}),
     ...(nextCursor !== undefined ? { nextCursor } : {}),
   };
@@ -178,8 +193,14 @@ export const SEARCH_TEXT = defineTool<typeof GrepInputSchema, SearchOutput>({
   name: 'search_text',
   title: 'Search Content',
   description:
-    'Search file contents for literal text or an RE2 regex, like grep; returns matching lines with line numbers ' +
-    'and paths relative to the root, ready to pass to read or edit. Patterns match within one line. find_files matches file names.',
+    'Search file contents under the roots for literal text or an RE2 regex. Use when you need the files and lines that contain some text. ' +
+    'Do not use it to find files by name; use `find_files` instead. ' +
+    'A regex may span lines; the hit is on its first line. ' +
+    'Skips hidden entries, .gitignore matches, and build folders unless includeHidden or includeIgnored. ' +
+    'Lines over 1000 chars are clipped around the match. ' +
+    'Stops early at 10000 matching lines or the timeout, setting stoppedReason. ' +
+    'Returns root, `file:line: text` rows (a named file prints its path once), matches with column and context, totals, and skip counts. ' +
+    'A multi-page or stopped first page also returns nextCursor, valid about 5 min after its last page, and resourceUri, valid about 60 s.',
   input: GrepInputSchema,
   readOnlyHint: true,
   deadline: true,
@@ -191,96 +212,96 @@ export const SEARCH_TEXT = defineTool<typeof GrepInputSchema, SearchOutput>({
     detail: buildSearchMatchDetail(result.totalMatches ?? 0, result.filesMatched ?? 0),
   }),
   mapPaths: mapOptionalPath,
-  run: async (args, ctx) => {
-    const requestedPath = ctx.fs.pathGuard.resolvePathOrRoot(args.path);
-    const paged = await paginate<SearchMatchPayload, SearchContentPageMetadata, JsonResourceResult>(
-      {
-        store: ctx.pageStore,
-        queryKey: pageQueryKey('search_text', { ...args, path: requestedPath }, [
-          'cursor',
-          'maxResults',
-        ]),
-        cursor: args.cursor,
-        pageSize: args.maxResults,
-        produce: async () => {
-          const { basePath, explicitFile } = await resolveSearchScope(
-            args.path,
-            ctx.fs,
-            ctx.signal,
-          );
-
-          const result = await searchContent(
-            basePath,
-            args.searchPattern,
-            {
-              includeHidden: args.includeHidden,
-              filePattern: args.pattern ?? '**/*',
-              caseSensitive: args.caseSensitive,
-              isRegex: args.isRegex,
-              maxResults: MAX_SEARCH_RESULTS,
-              skipIgnored: !args.includeIgnored,
-              context: args.context,
-              ...(explicitFile !== undefined ? { explicitFile } : {}),
-              ...(args.maxDepth !== undefined ? { maxDepth: args.maxDepth } : {}),
-              signal: ctx.signal,
-            },
-            ctx.fs.pathGuard,
-          );
-
-          // Relative to the root, not to basePath: `a.ts` from a search of
-          // `src` would name `<root>/a.ts` when passed back.
-          const paths = ctx.fs.pathGuard.resultPaths(basePath);
-          return {
-            items: buildSortedPayloads(result, paths),
-            metadata: { ...result.summary, root: paths.root },
-            truncated: result.summary.truncated,
-          };
-        },
-        externalize: (matches, metadata) =>
-          putJsonResource(ctx.resourceStore, `'${args.searchPattern}' matches`, {
-            ...searchContentOutput(matches, metadata, undefined, undefined),
-          }),
+  run: async (args, ctx) =>
+    await pagedScan({
+      tool: 'search_text',
+      args,
+      ctx,
+      allowFile: true,
+      scopeSignal: true,
+      produce: async ({ scope, paths, fs }) => {
+        const result = await searchContent(
+          scope,
+          args.searchPattern,
+          {
+            includeHidden: args.includeHidden,
+            ...(args.exclude !== undefined ? { exclude: args.exclude } : {}),
+            filePattern: args.pattern ?? '**/*',
+            caseSensitive: args.caseSensitive,
+            isRegex: args.isRegex,
+            maxResults: MAX_SEARCH_RESULTS,
+            skipIgnored: !args.includeIgnored,
+            context: args.context,
+            ...(args.maxDepth !== undefined ? { maxDepth: args.maxDepth } : {}),
+            signal: ctx.signal,
+          },
+          fs,
+        );
+        return {
+          items: buildSortedPayloads(result, paths),
+          metadata: {
+            ...result.summary,
+            root: paths.root,
+            namedFile: scope.explicitFile !== undefined,
+          } satisfies SearchContentPageMetadata,
+          truncated: result.summary.truncated,
+        };
       },
-    );
-
-    const structured = searchContentOutput(
-      paged.page,
-      paged.metadata,
-      paged.nextCursor,
-      paged.resource?.entry.uri,
-    );
-    const rows = renderRows(structured.matches, args.context > 0);
-    const body =
-      rows.length > 0
-        ? rows.join('\n')
-        : [
-            `No matches for '${args.searchPattern}'`,
-            zeroMatchHint({
-              ...args,
-              filesScanned: structured.filesScanned ?? 0,
-              incomplete: Boolean(
-                structured.stoppedReason ??
-                structured.skippedTooLarge ??
-                structured.skippedInaccessible,
-              ),
-            }),
-          ]
-            .filter(Boolean)
-            .join('\n');
-    const text =
-      body +
-      pageTrailer({
-        offset: paged.offset,
-        shown: structured.matches.length,
-        total: paged.metadata.matchingLines,
-        noun: 'matches',
-        tool: 'search_text',
-        nextCursor: structured.nextCursor,
-        nextArgs: args,
-        stoppedReason: structured.stoppedReason,
-        skippedTooLarge: structured.skippedTooLarge,
-        skippedInaccessible: structured.skippedInaccessible,
-      });
-    return { structured, text, resources: paged.resource ? [paged.resource.link] : [] };
-  },
+      // Context lines are retained strings too, so they count against the item cap.
+      weigh: (matches) =>
+        matches.reduce((n, m) => n + 1 + (m.before?.length ?? 0) + (m.after?.length ?? 0), 0),
+      externalize: (matches, metadata) =>
+        putJsonResource(ctx.resourceStore, `'${args.searchPattern}' matches`, {
+          ...searchContentOutput(matches, metadata, undefined, undefined),
+        }),
+      trailer: (metadata, page) => {
+        const skips = searchContentOutput(page, metadata, undefined, undefined);
+        return {
+          total: metadata.matchingLines,
+          noun: 'matches',
+          stoppedReason: skips.stoppedReason,
+          skippedTooLarge: skips.skippedTooLarge,
+          skippedBinary: skips.skippedBinary,
+          skippedInaccessible: skips.skippedInaccessible,
+          excludedDirs: skips.excludedDirs,
+          notes: hiddenLine(metadata.hiddenEntries),
+        };
+      },
+      render: ({ page, metadata, offset, trailer, nextCursor, resourceUri }) => {
+        const structured = searchContentOutput(page, metadata, nextCursor, resourceUri);
+        const rows = renderRows(structured.matches, args.context > 0, metadata.namedFile);
+        const body =
+          rows.length > 0
+            ? rows.join('\n')
+            : [
+                `No matches for '${args.searchPattern}'`,
+                zeroMatchHint({
+                  ...args,
+                  filesScanned: structured.filesScanned ?? 0,
+                  // Most trees hold a binary file, so one only explains the zero when
+                  // no text file was searched at all.
+                  incomplete:
+                    Boolean(
+                      structured.stoppedReason ??
+                      structured.skippedTooLarge ??
+                      structured.skippedInaccessible ??
+                      structured.excludedDirs,
+                    ) ||
+                    (structured.skippedBinary !== undefined &&
+                      structured.skippedBinary === structured.filesScanned),
+                }),
+              ]
+                .filter(Boolean)
+                .join('\n');
+        // A page that holds every match is the one case the pager's trailer does
+        // not total, so the count line appears there and only there.
+        const countLine =
+          metadata.matchingLines > 0 &&
+          offset === 0 &&
+          structured.matches.length === metadata.matchingLines
+            ? `\n\n// ${buildSearchMatchDetail(metadata.matchingLines, metadata.filesMatched)}`
+            : '';
+        return { structured, text: body + countLine + trailer };
+      },
+    }),
 });

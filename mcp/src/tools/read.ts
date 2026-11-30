@@ -1,13 +1,21 @@
 import type { ContentBlock } from '@modelcontextprotocol/server';
 
-import { createHash } from 'node:crypto';
 import { basename } from 'node:path';
 
 import * as z from 'zod/v4';
 
 import { processInParallel } from '../core/concurrency.ts';
-import { ErrorCode, FsError } from '../core/errors.ts';
+import { getMaxTextFileSize } from '../core/config.ts';
+import {
+  BINARY_FILE_MESSAGE,
+  createTooLargeError,
+  ErrorCode,
+  formatDetailedError,
+  FsError,
+  isBinaryRefusal,
+} from '../core/errors.ts';
 import { buildFileResourceLinkFor, buildFileResourceUri } from '../core/file-uri.ts';
+import type { ReadBytesResult, ReadOptions, ReadResult, ReadTextResult } from '../core/fs.ts';
 import {
   detectMimeFromContent,
   detectMimeType,
@@ -15,23 +23,25 @@ import {
   isKnownBinaryExtension,
 } from '../core/mime.ts';
 import {
-  BINARY_FILE_MESSAGE,
-  isBinaryRefusal,
-  type ReadFileResult,
-  type ReadSpec,
-} from '../core/read.ts';
+  base64EncodedBytes,
+  canLinkFile,
+  MAX_OUTBOUND_RESULT_BYTES,
+  type Transport,
+} from '../core/outbound.ts';
+import type { Utf16Encoding } from '../core/read.ts';
 import {
   defaultFalseBoolean,
   mapSingleOrBatchPaths,
+  type ReadRange,
   singleOrBatchPathsInput,
   validateReadRange,
 } from '../core/schema.ts';
 import {
-  base64EncodedBytes,
   DEFAULT_CONTINUATION_CHUNK_SIZE,
-  getMaxTextFileSize,
+  OVERSIZE_HEAD_LINES,
   PARALLEL_CONCURRENCY,
   READ_MANY_MAX_TOTAL_BYTES,
+  sha256Hex,
 } from '../core/util.ts';
 import type { BatchResult } from './batch.ts';
 import { isTotalFailure, runOverPaths } from './batch.ts';
@@ -45,10 +55,6 @@ import { routeBinaryRead } from './read-route.ts';
  */
 const MAX_LINE_NUMBER = 2_147_483_647;
 
-/** One spelling of the resource-content digest every read result that carries a hash uses. */
-const sha256Hex = (data: string | Buffer): string =>
-  createHash('sha256').update(data).digest('hex');
-
 const rangeField = (description: string, count = false) => {
   const field = z.int32().min(1, { message: 'Min: 1' });
   return (count ? field.max(100000, { message: 'Max: 100,000' }) : field)
@@ -57,43 +63,37 @@ const rangeField = (description: string, count = false) => {
 };
 
 const readRangeFields = {
-  head: rangeField('Return first N lines', true),
-  tail: rangeField('Return last N lines', true),
-  startLine: rangeField('Start line (1-indexed)'),
-  endLine: rangeField('End line (1-indexed); requires startLine'),
+  head: rangeField('First N lines. Not with tail or startLine/endLine.', true),
+  tail: rangeField('Last N lines. Not with head, startLine/endLine, or lineNumbers.', true),
+  startLine: rangeField('First line, 1-based. Without endLine, reads to the end.'),
+  endLine: rangeField('Last line, inclusive. Requires startLine.'),
 };
 
 /** A slice read: only a full read returns media or a binary resource. */
-function hasLineRange(args: {
-  head?: number | undefined;
-  tail?: number | undefined;
-  startLine?: number | undefined;
-  endLine?: number | undefined;
-}): boolean {
-  return (
-    args.head !== undefined ||
-    args.tail !== undefined ||
-    args.startLine !== undefined ||
-    args.endLine !== undefined
-  );
-}
+const hasLineRange = (args: ReadRange): boolean =>
+  [args.head, args.tail, args.startLine, args.endLine].some((line) => line !== undefined);
 
 const ReadFileInputSchema = singleOrBatchPathsInput({
-  includeHash: defaultFalseBoolean('Include SHA-256 hash of the returned content in the response'),
+  includeHash: defaultFalseBoolean(
+    'Include SHA-256 of the returned content (the slice for a partial read).',
+  ),
   binary: defaultFalseBoolean(
-    'Return a binary file that is not an image or audio whole, as a base64 embedded resource. Full reads only.',
+    'Return a non-image, non-audio binary file as a base64 resource. Whole reads only. Without it, such a file fails with BINARY_FILE.',
+  ),
+  lineNumbers: defaultFalseBoolean(
+    'Prefix each line with its number and a tab. Not with tail. Leave the prefix out of edit text.',
   ),
   ...readRangeFields,
 }).superRefine((value, ctx) => {
-  validateReadRange(
-    {
-      head: value.head,
-      tail: value.tail,
-      startLine: value.startLine,
-      endLine: value.endLine,
-    },
-    ctx,
-  );
+  validateReadRange(value, ctx);
+  if (value.lineNumbers && value.tail !== undefined) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['lineNumbers'],
+      message: "Cannot use 'lineNumbers' with 'tail': a tail read does not count lines.",
+      input: value,
+    });
+  }
   if (value.binary && hasLineRange(value)) {
     ctx.addIssue({
       code: 'custom',
@@ -107,7 +107,7 @@ const ReadFileInputSchema = singleOrBatchPathsInput({
 
 interface ReadContinuation {
   tool: 'read';
-  args: { path: string; startLine: number; endLine: number };
+  args: { path: string; startLine: number; endLine: number; lineNumbers?: true };
   hint: string;
 }
 
@@ -129,34 +129,49 @@ interface ReadPerPathValue {
   startLine?: number;
   endLine?: number;
   contentHash?: string;
+  encoding?: Utf16Encoding;
+  lossy?: true;
 }
 
 type ReadFileInput = z.infer<typeof ReadFileInputSchema>;
 
 const READ_TOOL_LABEL = 'Read';
 
-function buildReadSpec(args: ReadFileInput, signal?: AbortSignal): ReadSpec {
-  const signalPart = signal ? { signal } : {};
+function buildReadOptions(args: ReadFileInput, signal?: AbortSignal): ReadOptions {
+  const base = {
+    ...(signal ? { signal } : {}),
+    ...(args.paths !== undefined && hasLineRange(args)
+      ? { maxSize: READ_MANY_MAX_TOTAL_BYTES, hardCap: true }
+      : {}),
+  };
   const { head, tail, startLine, endLine } = args;
 
-  if (head !== undefined) return { kind: 'head', lines: head, ...signalPart };
-  if (tail !== undefined) return { kind: 'tail', lines: tail, ...signalPart };
+  if (head !== undefined) return { slice: { kind: 'head', lines: head }, ...base };
+  if (tail !== undefined) return { slice: { kind: 'tail', lines: tail }, ...base };
   if (startLine !== undefined || endLine !== undefined) {
     return {
-      kind: 'range',
-      start: startLine ?? 1,
-      ...(endLine !== undefined ? { end: endLine } : {}),
-      ...signalPart,
+      slice: {
+        kind: 'range',
+        start: startLine ?? 1,
+        ...(endLine !== undefined ? { end: endLine } : {}),
+      },
+      ...base,
     };
   }
-  return { kind: 'full', ...signalPart };
+  // A full read returns image/audio as a media block; binary: true also returns other binary.
+  return {
+    binary: args.binary ? 'allow' : 'media',
+    ...base,
+    ...(args.paths === undefined ? { oversizeHead: OVERSIZE_HEAD_LINES } : {}),
+  };
 }
 
 // No `totalLines`: only `readFull` counts them and a full read never leaves
 // more behind, so a continuation cannot know the total without a second pass.
 function buildReadContinuation(
-  result: ReadFileResult,
+  result: ReadTextResult,
   requestedPath: string,
+  lineNumbers: boolean,
 ): ReadContinuation | undefined {
   if (!result.hasMoreLines) return undefined;
   const linesRead = result.linesRead ?? 0;
@@ -174,7 +189,12 @@ function buildReadContinuation(
   const nextEnd = Math.min(nextStart + chunkSize - 1, MAX_LINE_NUMBER);
   return {
     tool: 'read',
-    args: { path: requestedPath, startLine: nextStart, endLine: nextEnd },
+    args: {
+      path: requestedPath,
+      startLine: nextStart,
+      endLine: nextEnd,
+      ...(lineNumbers ? { lineNumbers: true as const } : {}),
+    },
     hint: `More lines remain from ${String(nextStart)}. Read next chunk with these args.`,
   };
 }
@@ -188,34 +208,43 @@ function buildReadContinuation(
 type PerPathReadValue = ReadPerPathValue & {
   content?: string;
   fileSize?: number;
+  /** A whole read past the size limit that came back as its head. */
+  oversize?: true;
   mediaData?: string;
   blobData?: string;
 };
 
-interface BatchFileInfo {
-  index: number;
-  size: number;
-}
-
 interface BudgetItem {
   path: string;
   skip?: FsError;
+  /** Bytes the pre-pass charged this file. */
+  size?: number;
 }
 
 interface BudgetMode {
-  fullRead: boolean;
   binary: boolean;
 }
 
 /**
- * What a file costs the batch: one whose bytes ship as base64 costs that size.
- * Only a full read ships base64; a slice of an svg is text.
+ * What a full read costs the batch: base64 size for media/binary, raw size otherwise.
  */
-function budgetBytes(path: string, size: number, { fullRead, binary }: BudgetMode): number {
-  if (!fullRead) return size;
+function budgetBytes(path: string, size: number, { binary }: BudgetMode): number {
   const { kind } = detectMimeType(path);
   const base64 = kind === 'image' || kind === 'audio' || (binary && isKnownBinaryExtension(path));
   return base64 ? base64EncodedBytes(size) : size;
+}
+
+const SLICE_SKIP_SUGGESTION = 'Read it on its own with path, or ask for fewer lines.';
+
+function budgetSkip(path: string, maxTotalSize: number, suggestion?: string): FsError {
+  // undefined falls back to the TOO_LARGE default via the constructor's default param.
+  return new FsError(
+    ErrorCode.TOO_LARGE,
+    `Skipped: this file would push the batch past maxTotalSize (${String(maxTotalSize)} bytes). Read it alone with path, not paths.`,
+    path,
+    undefined,
+    suggestion,
+  );
 }
 
 async function collectFileBudget(
@@ -225,13 +254,12 @@ async function collectFileBudget(
   ctx: Pick<ToolCtx, 'fs' | 'signal' | 'log'>,
   mode: BudgetMode,
 ): Promise<BudgetItem[]> {
-  const indexed = filePaths.map((path, index) => ({ path, index }));
   const { results } = await processInParallel(
-    indexed,
-    async ({ path, index }): Promise<BatchFileInfo | undefined> => {
+    filePaths,
+    async (path): Promise<number | undefined> => {
       try {
         const out = await ctx.fs.stat(path);
-        return { index, size: budgetBytes(path, Math.min(out.stats.size, maxSize), mode) };
+        return budgetBytes(path, Math.min(out.stats.size, maxSize), mode);
       } catch (err: unknown) {
         ctx.log('debug', `collectFileBudget: stat failed for "${path}": ${String(err)}`, 'read');
         return undefined;
@@ -240,50 +268,56 @@ async function collectFileBudget(
     PARALLEL_CONCURRENCY,
     ctx.signal,
   );
-
-  const byIndex = new Map<number, BatchFileInfo>();
-  for (const { value: item } of results) {
-    if (item) byIndex.set(item.index, item);
-  }
+  const sizes = new Map(results.map(({ index, value }) => [index, value]));
 
   let total = 0;
   return filePaths.map((path, i): BudgetItem => {
-    const info = byIndex.get(i);
+    const size = sizes.get(i);
     // A failed stat is not skipped, so its read surfaces the
     // real error, not a misleading TOO_LARGE.
-    if (info === undefined) return { path };
+    if (size === undefined) return { path };
     // Skip this file only; a later, smaller file that still fits is read.
-    if (total + info.size > maxTotalSize) {
-      return {
-        path,
-        skip: new FsError(
-          ErrorCode.TOO_LARGE,
-          `Skipped: this file alone would push the batch past maxTotalSize (${String(maxTotalSize)} bytes). Read it on its own with path instead of paths.`,
-          path,
-        ),
-      };
+    if (total + size > maxTotalSize) {
+      return { path, skip: budgetSkip(path, maxTotalSize) };
     }
-    total += info.size;
-    return { path };
+    total += size;
+    return { path, size };
   });
 }
 
 function buildPerPathReadValue(
-  result: ReadFileResult,
-  options: { includeHash?: boolean; requestedPath: string },
+  result: ReadTextResult,
+  options: {
+    includeHash?: boolean;
+    lineNumbers: boolean;
+    requestedPath: string;
+    transport: Transport;
+  },
 ): PerPathReadValue {
   const mimeInfo = detectMimeFromContent(result.path, result.content);
   const continuation =
     result.hasMoreLines && result.readMode !== 'tail'
-      ? buildReadContinuation(result, options.requestedPath)
+      ? buildReadContinuation(result, options.requestedPath, options.lineNumbers)
       : undefined;
   const contentHash = options.includeHash ? sha256Hex(result.content) : undefined;
 
-  const canLink = result.fileSize === undefined || result.fileSize <= getMaxTextFileSize();
+  // A slice is not the file, so the link rule gets its size, not its content.
+  // resources/read serves a decoded file's raw bytes, not this text, so it gets no link.
+  const canLink =
+    result.encoding === undefined &&
+    (result.fileSize === undefined || result.fileSize <= getMaxTextFileSize()) &&
+    canLinkFile(options.transport, {
+      uri: buildFileResourceUri(result.path),
+      mimeType: mimeInfo.mimeType,
+      size: result.fileSize ?? Buffer.byteLength(result.content, 'utf8'),
+      // resources/read picks base64 by this kind, so an svg slice is held to that rule.
+      kind: mimeInfo.kind,
+    });
 
   return {
     content: result.content,
     ...(result.fileSize !== undefined ? { fileSize: result.fileSize } : {}),
+    ...(result.oversize ? { oversize: true } : {}),
     mimeType: mimeInfo.mimeType,
     kind: mimeInfo.kind,
     ...(continuation ? { continuation } : {}),
@@ -295,58 +329,147 @@ function buildPerPathReadValue(
     ...(result.startLine !== undefined ? { startLine: result.startLine } : {}),
     ...(result.endLine !== undefined ? { endLine: result.endLine } : {}),
     ...(contentHash !== undefined ? { contentHash } : {}),
+    ...(result.encoding !== undefined ? { encoding: result.encoding } : {}),
+    ...(result.lossy ? { lossy: true } : {}),
     ...(canLink ? { resourceUri: buildFileResourceUri(result.path) } : {}),
     modified: result.modified,
   };
 }
 
 /**
- * The two facts the model cannot act on without: that lines were dropped, and
- * the exact args to get the next chunk. Both used to live only in the structured
- * half, which no longer reaches the model. Each line is `//` prefixed and set
- * off by a blank line so it cannot be read as file bytes — do not drop either
- * guard.
+ * `cat -n` for `read`. `count` decides what is a line: a final newline ends one
+ * in a whole file but separates a blank last line in a slice, and the text alone
+ * cannot tell them apart.
  */
-function readTrailer(v: PerPathReadValue): string[] {
-  const lines: string[] = [];
-  if (v.continuation) {
-    lines.push(
-      `// truncated: ${v.continuation.hint} Continue: read ${JSON.stringify(v.continuation.args)}`,
-    );
-  } else if (v.hasMoreLines && v.linesRead !== undefined) {
-    // A tail read gets no continuation — there are no args that read *backwards*
-    // — so say what was shown rather than leaving the truncation silent.
-    lines.push(`// truncated: showing last ${String(v.linesRead)} lines`);
+function numberLines(content: string, firstLine: number, count: number): string {
+  return content
+    .split('\n')
+    .map((line, i) => (i < count ? `${String(firstLine + i)}\t${line}` : line))
+    .join('\n');
+}
+
+/** What numbering adds: a tab per line plus each line number's digits, counted without building them. */
+function numberingBytes(firstLine: number, count: number): number {
+  const last = firstLine + count - 1;
+  let bytes = count;
+  for (let digits = 1, floor = 1; floor <= last; digits++, floor *= 10) {
+    const lines = Math.min(last, floor * 10 - 1) - Math.max(firstLine, floor) + 1;
+    if (lines > 0) bytes += lines * digits;
   }
-  if (v.contentHash !== undefined) lines.push(`// sha256: ${v.contentHash}`);
-  return lines;
+  return bytes;
 }
 
 /**
- * `binary: true` after the text path refused the file as binary. readRaw
- * re-validates the path (roots, denylist) and enforces the same size cap.
- * A file refused by its extension can still probe as text: it ships as the
- * extension says, octet-stream.
+ * Numbering a newline-heavy file multiplies it many times over, so refuse before
+ * building the text: the executor's size refusal only runs after it exists.
  */
-async function readBinaryResource(
-  filePath: string,
+function assertNumberingFits(result: ReadTextResult, filePath: string, transport: Transport): void {
+  const max = getMaxTextFileSize();
+  const limit = transport === 'stdio' ? Math.min(max, MAX_OUTBOUND_RESULT_BYTES) : max;
+  const bytes =
+    Buffer.byteLength(result.content, 'utf8') +
+    numberingBytes(result.startLine ?? 1, result.linesRead ?? 0);
+  if (bytes > limit) {
+    throw createTooLargeError(bytes, limit, filePath, {
+      label: 'with line numbers',
+      suggestion: 'Read a slice with head or startLine/endLine, or leave out lineNumbers.',
+    });
+  }
+}
+
+/** A partial read the size limit cut short, as opposed to a slice returned whole. */
+function wasCut(v: PerPathReadValue): boolean {
+  const asked =
+    v.head ??
+    v.tail ??
+    (v.startLine !== undefined && v.endLine !== undefined
+      ? v.endLine - v.startLine + 1
+      : undefined);
+  return asked === undefined || (v.linesRead ?? 0) < asked;
+}
+
+/**
+ * The two facts the model cannot act on without: that lines remain, and the
+ * exact args to get the next chunk. Both used to live only in the structured
+ * half, which no longer reaches the model. `truncated` means the size limit cut
+ * the read; a slice returned as asked only says more lines remain. Each line is
+ * `//` prefixed and set off by a blank line so it cannot be read as file bytes —
+ * do not drop either guard.
+ */
+function readTrailer(v: PerPathReadValue): string[] {
+  const lines: string[] = [];
+  if (v.oversize && v.continuation) {
+    const args = JSON.stringify(v.continuation.args);
+    lines.push(
+      `// truncated: file is ${String(v.fileSize)} bytes, over the ${String(getMaxTextFileSize())}-byte whole-read limit; showing lines 1-${String(v.linesRead)}. Continue: read ${args}`,
+    );
+  } else if (v.continuation) {
+    const args = JSON.stringify(v.continuation.args);
+    lines.push(
+      wasCut(v)
+        ? `// truncated: ${v.continuation.hint} Continue: read ${args}`
+        : `// more lines from ${String(v.continuation.args.startLine)}. Continue: read ${args}`,
+    );
+  } else if (v.hasMoreLines && v.linesRead !== undefined) {
+    // A tail read gets no continuation — there are no args that read *backwards*
+    // — so say what was shown rather than leaving the rest silent.
+    lines.push(
+      wasCut(v)
+        ? `// truncated: showing last ${String(v.linesRead)} lines`
+        : `// more lines above: showing last ${String(v.linesRead)} lines`,
+    );
+  } else if (v.startLine !== undefined && v.linesRead === 0) {
+    lines.push(`// no lines at or after line ${String(v.startLine)}`);
+  }
+  if (v.encoding !== undefined) {
+    lines.push(
+      `// decoded from ${v.encoding.toUpperCase()}: edit, patch, replace_text and diff refuse this file`,
+    );
+  } else if (v.lossy) {
+    lines.push(
+      '// not UTF-8, shown with U+FFFD: edit, patch, replace_text and diff refuse this file',
+    );
+  }
+  if (v.contentHash !== undefined) {
+    const slice = v.head !== undefined || v.tail !== undefined || v.startLine !== undefined;
+    lines.push(`// sha256${slice ? ' (slice)' : ''}: ${v.contentHash}`);
+  }
+  return lines;
+}
+
+/** A full read's bytes: image/audio as a media block, other binary as an embedded resource. */
+function bytesReadValue(
+  raw: ReadBytesResult,
   args: ReadFileInput,
-  ctx: ToolCtx,
-): Promise<PerPathReadValue> {
-  const raw = await ctx.fs.readRaw(filePath, { signal: ctx.signal });
-  const asText = raw.kind === 'text';
-  const kind: FileKind = asText ? 'binary' : raw.kind;
-  const mimeType = asText ? 'application/octet-stream' : raw.mimeType;
+  transport: Transport,
+): PerPathReadValue {
   const size = raw.content.length;
+  const uri = buildFileResourceUri(raw.validPath);
+  const contentHash = args.includeHash ? { contentHash: sha256Hex(raw.content) } : {};
+  if (raw.kind === 'image' || raw.kind === 'audio') {
+    const canLink = canLinkFile(transport, { uri, mimeType: raw.mimeType, size, kind: raw.kind });
+    return {
+      content: `[binary ${raw.kind} content: ${String(size)} bytes; returned as a ${raw.kind} content block]`,
+      mimeType: raw.mimeType,
+      kind: raw.kind,
+      size,
+      ...(canLink ? { resourceUri: uri } : {}),
+      modified: raw.modified,
+      mediaData: raw.content.toString('base64'),
+      ...contentHash,
+    };
+  }
   return {
-    content: `[binary ${kind} content: ${String(size)} bytes (${mimeType}); returned as an embedded resource block]`,
-    mimeType,
-    kind,
+    content: `[binary ${raw.kind} content: ${String(size)} bytes (${raw.mimeType}); returned as an embedded resource block]`,
+    mimeType: raw.mimeType,
+    kind: raw.kind,
     size,
-    resourceUri: buildFileResourceUri(raw.validPath),
+    // Not gated by canLinkFile: the embedded block needs it, and a blob too
+    // large for stdio makes refuseOversized refuse the whole result anyway.
+    resourceUri: uri,
     modified: raw.modified,
     blobData: raw.content.toString('base64'),
-    ...(args.includeHash ? { contentHash: sha256Hex(raw.content) } : {}),
+    ...contentHash,
   };
 }
 
@@ -355,59 +478,45 @@ async function readOnePath(
   args: ReadFileInput,
   ctx: ToolCtx,
 ): Promise<PerPathReadValue> {
-  // Image/audio full read: return a media content block instead of throwing
-  // INVALID_INPUT ("Binary file detected."). Line-range reads are
-  // text-oriented and stay rejected. `readRaw` enforces the same size cap as
-  // the text path (getMaxTextFileSize), so a too-large image surfaces TOO_LARGE
-  // rather than blowing memory. svg is kind 'image' in EXT_MAP, so readRaw
-  // reports it binary and it returns as an image block.
+  // One guarded open: read classifies the file from its leading bytes and
+  // either returns its bytes (media, or any binary with binary: true) or its
+  // text. A line slice is text only, so binary is refused there.
   const isRangeRead = hasLineRange(args);
-  if (!isRangeRead) {
-    const mime = detectMimeType(filePath);
-    if (mime.kind === 'image' || mime.kind === 'audio') {
-      const raw = await ctx.fs.readRaw(filePath, { signal: ctx.signal });
-      if (raw.isBinary) {
-        return {
-          content: `[binary ${mime.kind} content: ${String(raw.content.length)} bytes; returned as a ${mime.kind} content block]`,
-          mimeType: raw.mimeType,
-          kind: mime.kind,
-          size: raw.content.length,
-          resourceUri: buildFileResourceUri(raw.validPath),
-          modified: raw.modified,
-          mediaData: raw.content.toString('base64'),
-          ...(args.includeHash ? { contentHash: sha256Hex(raw.content) } : {}),
-        };
-      }
-    }
-  }
-
-  const spec = buildReadSpec(args, ctx.signal);
-  // The read re-validates and re-stats: the budget pass's stat is only a
-  // size estimate, never a substitute for the guarded open.
-  let result: ReadFileResult;
+  let result: ReadResult;
   try {
-    result = await ctx.fs.readFile(filePath, spec);
+    result = await ctx.fs.read(filePath, buildReadOptions(args, ctx.signal));
   } catch (error: unknown) {
+    if (
+      args.paths !== undefined &&
+      isRangeRead &&
+      error instanceof FsError &&
+      error.code === ErrorCode.TOO_LARGE
+    ) {
+      throw budgetSkip(filePath, READ_MANY_MAX_TOTAL_BYTES, SLICE_SKIP_SUGGESTION);
+    }
     if (!isBinaryRefusal(error)) throw error;
-    // The schema refuses binary with a range, so this is always a full read.
-    if (args.binary) return await readBinaryResource(filePath, args, ctx);
     throw new FsError(
-      ErrorCode.INVALID_INPUT,
+      ErrorCode.BINARY_FILE,
       isRangeRead
-        ? `${BINARY_FILE_MESSAGE} It has no lines; read it whole with binary: true to get it as a base64 embedded resource.`
-        : `${BINARY_FILE_MESSAGE} Pass binary: true to get it as a base64 embedded resource.`,
+        ? `${BINARY_FILE_MESSAGE} It has no lines. Read it whole with binary: true to get a base64 embedded resource.`
+        : `${BINARY_FILE_MESSAGE} Pass binary: true to get a base64 embedded resource.`,
       filePath,
       error,
     );
   }
+  if (result.type === 'bytes') return bytesReadValue(result, args, ctx.transport);
+
+  if (args.lineNumbers) assertNumberingFits(result, filePath, ctx.transport);
 
   return buildPerPathReadValue(result, {
     includeHash: args.includeHash,
+    lineNumbers: args.lineNumbers,
     // The continuation is args the caller pastes back, so it echoes the path
     // they wrote, or the root-resolved one a relative path was rewritten to.
     // `result.path` is the real path — on Windows that is a backslash-doubling
     // JSON string that also spells out the server root.
     requestedPath: filePath,
+    transport: ctx.transport,
   });
 }
 
@@ -415,11 +524,24 @@ export const READ = defineTool<typeof ReadFileInputSchema, BatchResult<ReadPerPa
   name: 'read',
   title: 'Read File',
   description:
-    'Read text files, like cat: whole, or one slice via head, tail, or startLine/endLine. ' +
-    'Images and audio return as media; PDF/DjVu, e-books, Office files, archives and videos are opened ' +
-    'automatically with read_pdf_pages, read_document or read_video_frames (call those directly for more pages, offsets or frames). ' +
-    'Pass binary: true to get any other binary file, or one of those whole, as a base64 embedded resource.',
+    'Read one file or up to 1000, whole or as a line slice. ' +
+    'Use when you know the path. ' +
+    'Do not use it to check size or existence; use `stat` instead. ' +
+    'To locate content, use `search_text`, `find_files`, or `list`. ' +
+    'Only whole reads return images and audio as media; a single whole read of a PDF/DjVu, e-book, Office file, archive or video ' +
+    'is opened automatically with read_pdf_pages, read_document or read_video_frames (call those directly for more pages, offsets or frames); ' +
+    'other binary files fail with BINARY_FILE unless binary: true. ' +
+    'Pick one slice (head, tail, or startLine/endLine); it applies to every batch file. ' +
+    'Past the size limit: a single-path whole read returns its first 2000 lines (up to 256 KiB) with continuation args; a head or range is truncated; a batch file fails TOO_LARGE. ' +
+    'UTF-16 text with a byte-order mark is returned decoded, with encoding set; past the size limit it fails TOO_LARGE in every mode. ' +
+    'Non-UTF-8 text is returned with U+FFFD and lossy: true. ' +
+    'A batch shares a 512 KiB budget: an overflowing file is skipped and later files still read. isError means every path failed. ' +
+    'Returns text plus per-path results[]: an error, or linesRead, hasMoreLines, continuation args, modified, optional contentHash. ' +
+    'Full reads add totalLines; a tail gets no continuation.',
   input: ReadFileInputSchema,
+  // Claude Code spills a text result over 50,000 characters to a file, which
+  // may sit outside the roots where this server's own tools cannot read it.
+  listMeta: { 'anthropic/maxResultSizeChars': 200_000 },
   readOnlyHint: true,
   deadline: true,
   defaultErrorCode: ErrorCode.NOT_FILE,
@@ -446,23 +568,77 @@ export const READ = defineTool<typeof ReadFileInputSchema, BatchResult<ReadPerPa
     // matching document tool; its result shape differs from read's, hence the cast.
     const routed = await routeBinaryRead(args, ctx);
     if (routed) return routed as never;
-    const items: BudgetItem[] =
-      args.paths !== undefined
-        ? await collectFileBudget(
-            args.paths,
-            READ_MANY_MAX_TOTAL_BYTES,
-            getMaxTextFileSize(),
-            ctx,
-            { fullRead: !hasLineRange(args), binary: args.binary },
-          )
-        : [{ path: args.path ?? '' }];
+    const slice = args.paths !== undefined && hasLineRange(args);
+    const rawItems: BudgetItem[] =
+      args.paths === undefined
+        ? [{ path: args.path ?? '' }]
+        : slice
+          ? args.paths.map((path) => ({ path }))
+          : await collectFileBudget(
+              args.paths,
+              READ_MANY_MAX_TOTAL_BYTES,
+              getMaxTextFileSize(),
+              ctx,
+              {
+                binary: args.binary,
+              },
+            );
+    const items = rawItems.map((item, index) => ({ ...item, index }));
+    // A whole batch starts from what the pre-pass charged; a slice batch charges as it reads.
+    let charged = slice ? 0 : rawItems.reduce((n, item) => n + (item.size ?? 0), 0);
+    let nextToCharge = 0;
+    const waiters = new Map<number, () => void>();
+    const waitForTurn = (index: number): Promise<void> =>
+      nextToCharge === index
+        ? Promise.resolve()
+        : new Promise<void>((resolve) => {
+            waiters.set(index, resolve);
+          });
+    const advanceTurn = (): void => {
+      nextToCharge += 1;
+      const wake = waiters.get(nextToCharge);
+      if (wake) {
+        waiters.delete(nextToCharge);
+        wake();
+      }
+    };
     const { results: ordered, summary } = await runOverPaths(
       items,
       ctx,
       ErrorCode.NOT_FILE,
-      ({ path, skip }) => {
-        if (skip) throw skip;
-        return readOnePath(path, args, ctx);
+      async ({ path, skip, index, size: budgeted }) => {
+        let value: PerPathReadValue | undefined;
+        try {
+          if (skip) throw skip;
+          value = await readOnePath(path, args, ctx);
+        } finally {
+          if (args.paths !== undefined) {
+            await waitForTurn(index);
+            if (value !== undefined) {
+              const size = Buffer.byteLength(value.content ?? '', 'utf8');
+              // A decoded UTF-16 file can outgrow the stat size the pre-pass charged.
+              const cost = slice
+                ? size
+                : value.encoding !== undefined
+                  ? Math.max(size - (budgeted ?? 0), 0)
+                  : 0;
+              if (charged + cost <= READ_MANY_MAX_TOTAL_BYTES) {
+                charged += cost;
+              } else {
+                value = undefined;
+              }
+            }
+            advanceTurn();
+          }
+        }
+        if (value === undefined) {
+          throw budgetSkip(
+            path,
+            READ_MANY_MAX_TOTAL_BYTES,
+            slice ? SLICE_SKIP_SUGGESTION : undefined,
+          );
+        }
+        return value;
       },
     );
 
@@ -505,7 +681,12 @@ export const READ = defineTool<typeof ReadFileInputSchema, BatchResult<ReadPerPa
 
     const [firstOrdered] = ordered;
     const body = (v: PerPathReadValue): string => {
-      const content = v.content ?? 'read failed';
+      const bytes = v.content ?? 'read failed';
+      // A media or binary placeholder is a note about the file, not its lines.
+      const content =
+        args.lineNumbers && v.mediaData === undefined && v.blobData === undefined
+          ? numberLines(bytes, v.startLine ?? 1, v.linesRead ?? 0)
+          : bytes;
       const trailer = readTrailer(v);
       if (trailer.length === 0) return content;
       // Exactly one blank line between the bytes and the trailer, whether or not
@@ -515,13 +696,15 @@ export const READ = defineTool<typeof ReadFileInputSchema, BatchResult<ReadPerPa
     const text =
       ordered.length === 1 && firstOrdered !== undefined
         ? 'error' in firstOrdered
-          ? firstOrdered.error.message
+          ? formatDetailedError(firstOrdered.error)
           : body(firstOrdered.value)
         : ordered
             .map((r) => {
               const header = `// ${r.path}`;
               if ('value' in r) return `${header}\n${body(r.value)}`;
-              return `${header}\n// Error: ${r.error.message}`;
+              const { code, message, suggestion } = r.error;
+              const next = suggestion ? `\n// ${suggestion}` : '';
+              return `${header}\n// Error: ${code}: ${message}${next}`;
             })
             .join('\n\n');
 
@@ -536,6 +719,7 @@ export const READ = defineTool<typeof ReadFileInputSchema, BatchResult<ReadPerPa
       const {
         content: _content,
         fileSize: _fileSize,
+        oversize: _oversize,
         mediaData: _mediaData,
         blobData: _blobData,
         ...value
@@ -554,10 +738,10 @@ export const READ = defineTool<typeof ReadFileInputSchema, BatchResult<ReadPerPa
   oversizeRemedy: (result) => {
     const types = new Set(result.resources?.map((b) => b.type));
     if (types.has('image') || types.has('audio')) {
-      return 'This media file is too large to return over the stdio transport; connect over HTTP, or raise it as a smaller file.';
+      return 'This media file is too large for the stdio transport. Connect over HTTP, or use a smaller file.';
     }
     if (types.has('resource')) {
-      return 'This binary file is too large to return over the stdio transport; connect over HTTP.';
+      return 'This binary file is too large for the stdio transport. Connect over HTTP.';
     }
     return 'Read a slice with head, tail, or startLine/endLine.';
   },

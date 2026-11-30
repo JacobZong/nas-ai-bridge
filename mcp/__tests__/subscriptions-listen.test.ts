@@ -2,7 +2,7 @@ import { Client, type McpSubscription } from '@modelcontextprotocol/client';
 import { LATEST_PROTOCOL_VERSION, ProtocolErrorCode } from '@modelcontextprotocol/server';
 
 import assert from 'node:assert/strict';
-import { writeFile } from 'node:fs/promises';
+import { readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, describe, it } from 'node:test';
@@ -12,6 +12,7 @@ import { buildFileResourceUri } from '../src/core/file-uri.ts';
 import { MAX_WATCHERS } from '../src/core/watcher-registry.ts';
 import { listenSubscriptionUris } from '../src/transport/shared.ts';
 import {
+  assertOneNotificationPerRound,
   bootHttpTest,
   cleanupTestRoot,
   createTestHttpHarness,
@@ -114,8 +115,7 @@ describe('HTTP watcher fan-out and listen admission', () => {
 
     const subscription = await client.listen({ resourceSubscriptions: [validUri] });
     try {
-      await writeFile(filePath, 'changed');
-      await waitForResourceUpdate(client, validUri);
+      await waitForResourceUpdate(client, validUri, () => writeFile(filePath, 'changed'));
     } finally {
       await subscription.close();
     }
@@ -256,14 +256,14 @@ describe('HTTP watcher fan-out (multi-subscriber)', () => {
   it('both subscribers receive the update for one file URI', async () => {
     const filePath = join(tmpDir, 'fanout.txt');
     const uri = buildFileResourceUri(filePath);
-    let countA = 0;
-    let countB = 0;
+    const arrivalsA: number[] = [];
+    const arrivalsB: number[] = [];
 
     clientA.setNotificationHandler('notifications/resources/updated', (n) => {
-      if ((n.params as { uri: string }).uri === uri) countA += 1;
+      if ((n.params as { uri: string }).uri === uri) arrivalsA.push(performance.now());
     });
     clientB.setNotificationHandler('notifications/resources/updated', (n) => {
-      if ((n.params as { uri: string }).uri === uri) countB += 1;
+      if ((n.params as { uri: string }).uri === uri) arrivalsB.push(performance.now());
     });
 
     subA = await clientA.listen({ resourceSubscriptions: [uri] });
@@ -271,10 +271,10 @@ describe('HTTP watcher fan-out (multi-subscriber)', () => {
 
     await writeFile(filePath, 'changed');
 
-    await waitFor(() => countA >= 1 && countB >= 1);
+    await waitFor(() => arrivalsA.length > 0 && arrivalsB.length > 0);
     await setTimeout(150);
-    assert.strictEqual(countA, 1, 'subscriber A must receive exactly one update');
-    assert.strictEqual(countB, 1, 'subscriber B must receive exactly one update');
+    assertOneNotificationPerRound(arrivalsA, 'subscriber A');
+    assertOneNotificationPerRound(arrivalsB, 'subscriber B');
 
     await subA.close();
     await subB.close();
@@ -312,13 +312,10 @@ describe('HTTP watcher fan-out (multi-subscriber)', () => {
   });
 });
 
-// Recursive directory watch (#13): one client subscribes to a DIRECTORY URI.
-// Pre-fix, `attach` called `watch(path, cb)` with no options, so child changes
-// were not reported. With `{ recursive: true }` for directories, creating a
-// child file must notify the subscriber. Note: this creates a DIRECT child,
-// which a non-recursive directory watch also catches; nested-grandchild
-// coverage depends on platform recursive support (macOS/Windows only — see the
-// `attach` ponytail comment), so it is not asserted here to stay green on Linux.
+// Directory watch (#13): one client subscribes to a DIRECTORY URI and creating
+// a child file must notify it. The child is a DIRECT child on purpose: macOS
+// and Windows watch the tree, Linux watches the directory alone (see `attach`),
+// so only a direct child is reported everywhere.
 describe('HTTP recursive directory watch', () => {
   let tmpDir: string;
   let http: HttpTestContext;
@@ -346,8 +343,7 @@ describe('HTTP recursive directory watch', () => {
     subscription = await client.listen({ resourceSubscriptions: [dirUri] });
 
     const childPath = join(tmpDir, 'child.txt');
-    await writeFile(childPath, 'new child');
-    await waitForResourceUpdate(client, dirUri);
+    await waitForResourceUpdate(client, dirUri, () => writeFile(childPath, 'new child'));
   });
 });
 
@@ -488,8 +484,7 @@ describe('HTTP duplicate listen does not consume capacity', () => {
     // Establish the watcher for `uri` first and prove it is live through a
     // delivered notification.
     sub = await client.listen({ resourceSubscriptions: [uri] });
-    await writeFile(filePath, 'first-change');
-    await waitForResourceUpdate(client, uri);
+    await waitForResourceUpdate(client, uri, () => writeFile(filePath, 'first-change'));
 
     // `uri` now occupies exactly one slot. Fill every remaining slot with real
     // files and include `uri` again in the same batch. The already-watched URI
@@ -542,8 +537,69 @@ describe('HTTP re-listen after full release', () => {
     await setTimeout(100);
 
     sub = await client.listen({ resourceSubscriptions: [uri] });
-    await writeFile(filePath, 'changed-after-relisten');
-    await waitForResourceUpdate(client, uri);
+    await waitForResourceUpdate(client, uri, () => writeFile(filePath, 'changed-after-relisten'));
+  });
+});
+
+// Undo restore visibility: the restore path writes through diskWorld's real
+// fs ops, and the watcher is writer-agnostic (parent-dir watch + basename
+// filter, watcher-registry.ts attach), so a subscriber must hear an undo the
+// same way it hears an external write. Pin it end to end — no other test
+// drives undo through a live subscription. Catches: restore switching to a
+// write path that bypasses parent-dir events, or notifyAll dropped from the
+// watcher callback.
+describe('HTTP undo restore notifies subscribers', () => {
+  let tmpDir: string;
+  let http: HttpTestContext;
+  let client: Client;
+  let subscription: McpSubscription | undefined;
+
+  before(async () => {
+    tmpDir = await createTestRoot();
+    await writeTestFile(tmpDir, 'undo-watch.txt', 'initial');
+    http = await bootHttpTest([tmpDir]);
+    client = await http.makeClient('http-undo-notify');
+  });
+
+  after(async () => {
+    try {
+      await subscription?.close();
+    } catch {
+      /* subscription may already be torn down */
+    }
+    await http.close();
+    await cleanupTestRoot(tmpDir);
+  });
+
+  it('a watched file restored by undo sends notifications/resources/updated', async () => {
+    const filePath = join(tmpDir, 'undo-watch.txt');
+    const uri = buildFileResourceUri(filePath);
+
+    subscription = await client.listen({ resourceSubscriptions: [uri] });
+
+    // Edit through the tool so the journal records an undo step, and wait for
+    // THAT write's notification to land before undoing: the second wait below
+    // must then be satisfied by the restore alone, not by the edit's own
+    // debounced event.
+    let undoId: string | undefined;
+    await waitForResourceUpdate(client, uri, async () => {
+      const edited = (await client.callTool({
+        name: 'edit',
+        arguments: {
+          path: filePath,
+          edits: [{ oldText: 'initial', newText: 'changed' }],
+        },
+      })) as { _meta?: { undo?: string } };
+      undoId = edited._meta?.undo;
+    });
+    assert.ok(undoId, 'edit result must carry the undo id in _meta.undo');
+
+    await waitForResourceUpdate(client, uri, () =>
+      client.callTool({ name: 'undo', arguments: { id: undoId } }),
+    );
+
+    // The notification must belong to a real restore, not a spurious event.
+    assert.strictEqual(await readFile(filePath, 'utf8'), 'initial');
   });
 });
 

@@ -1,19 +1,37 @@
-import type { Stats } from 'node:fs';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { lstatSync, realpathSync, type Stats } from 'node:fs';
 import { lstat, readdir, readlink, realpath, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import {
+  basename,
+  delimiter,
+  dirname,
+  isAbsolute,
+  join,
+  parse,
+  relative,
+  resolve,
+  sep,
+} from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
 
 import { runExclusive, withAbort } from './concurrency.ts';
-import { cli } from './config.ts';
+import {
+  getAllowCwdWalk,
+  getAllowMissingRoots,
+  getConfineRoots,
+  getRootBoundary,
+  getToolTimeoutMs,
+} from './config.ts';
 import {
   classifyCauseChain,
   ErrorCode,
   FsError,
   isFsError,
   isNotFoundErrno,
-  isSkippableErrno,
+  NO_GRANT_SUGGESTION,
+  OUTSIDE_ROOTS_SUGGESTION,
   rethrowIfAborted,
-  SKIPPABLE_FS_CODES,
 } from './errors.ts';
 import { Logger } from './observability.ts';
 import { findProjectRoot, isUnsafeCwdPath, resolveConfiguredDirs } from './path-discovery.ts';
@@ -21,10 +39,14 @@ import {
   escapeNonAscii,
   expandHome,
   getReservedDeviceNameForPath,
+  hasAlternateDataStream,
+  hasTrailingDotOrSpace,
+  IS_CASE_INSENSITIVE_FS,
   IS_WINDOWS,
   isPathInsideDirectory,
-  isPathWithinDirectories,
+  isPathSeparator,
   isSamePath,
+  isUncOrDevicePath,
   isUnresolvableDrivePath,
   isWindowsDrivePath,
   isWindowsDriveRelativePath,
@@ -33,9 +55,10 @@ import {
   normalizePath,
   toPosixRelative,
   unicodeMatchKey,
+  unicodeMatchKeyExactCase,
 } from './path-utils.ts';
 import { SensitiveMatcher } from './sensitive.ts';
-import { parseTrueEnvFlag, ROOTS_TIMEOUT_MS } from './util.ts';
+import { ROOTS_HOLD_MS, ROOTS_TIMEOUT_MS } from './util.ts';
 
 // Allowed-directory assembly and the PathGuard that enforces it. The
 // sensitive-file denylist lives in sensitive.ts, and the character-level
@@ -44,6 +67,183 @@ import { parseTrueEnvFlag, ROOTS_TIMEOUT_MS } from './util.ts';
 
 /** Links followed, or respelling rounds run, before a path is refused (Linux ELOOP's 40). */
 const MAX_SYMLINK_HOPS = 40;
+
+/** Races only validation, never a commit, so a hung mount ends at the tool timeout. */
+function boundedValidation<T>(pending: Promise<T>): Promise<T> {
+  return withAbort(pending, AbortSignal.timeout(getToolTimeoutMs()));
+}
+
+/** Folders one scan has found reachable from a root without passing a link. */
+const linkFreeDirs = new AsyncLocalStorage<Set<string>>();
+
+/**
+ * Runs one scan with `PathGuard.reachesRemoteLink` remembering the folders it
+ * found to hold no link, so the files of one folder share its check. Only
+ * Windows runs that check at all.
+ */
+// shortcut: another process swapping a folder for a link mid-scan goes unchecked until the scan ends; key the memory to the folder's lstat ino and mtime if that race matters.
+export function withLinkFreeDirs<T>(fn: () => Promise<T>): Promise<T> {
+  return IS_WINDOWS ? linkFreeDirs.run(new Set(), fn) : fn();
+}
+
+/** Grant folders the person refused in this call, and how they answered. */
+const refusedGrants = new AsyncLocalStorage<{
+  readonly dirs: readonly string[];
+  readonly answer: string;
+}>();
+
+/**
+ * Runs one call with a path under a refused grant folder denied with the
+ * person's answer, instead of the out-of-root advice that invites a retry.
+ */
+export function withRefusedGrants<T>(
+  refused: { readonly dirs: readonly string[]; readonly answer: string } | undefined,
+  fn: () => Promise<T>,
+): Promise<T> {
+  return refused ? refusedGrants.run(refused, fn) : fn();
+}
+
+/** What a move, copy or rename does: see `PathGuard.resolveTransferDestination`. */
+export type TransferKind = 'distinct' | 'respelling' | 'self';
+
+/**
+ * Whether two spellings that differ only in case name one entry, by identity.
+ * isSamePath folds ASCII only, but NTFS and APFS also fold `É` and `é`, so a
+ * rename between them would read as two entries. A hard link is not an alias:
+ * its names differ beyond case, and it never reaches the identity test.
+ */
+async function isCaseAliasOfEntry(left: string, right: string): Promise<boolean> {
+  if (!IS_CASE_INSENSITIVE_FS || left.toLowerCase() !== right.toLowerCase()) return false;
+  const [a, b] = await Promise.all([
+    lstat(left).catch(() => undefined),
+    lstat(right).catch(() => undefined),
+  ]);
+  if (!a || !b) return false;
+  if (a.ino !== 0 && b.ino !== 0) {
+    return a.dev === b.dev && a.ino === b.ino;
+  }
+  try {
+    const [realLeft, realRight] = await Promise.all([realpath(left), realpath(right)]);
+    return realLeft === realRight;
+  } catch {
+    return false;
+  }
+}
+
+function isCaseAliasOfEntrySync(left: string, right: string): boolean {
+  if (!IS_CASE_INSENSITIVE_FS || left.toLowerCase() !== right.toLowerCase()) return false;
+  let a: Stats | undefined;
+  let b: Stats | undefined;
+  try {
+    a = lstatSync(left);
+    b = lstatSync(right);
+  } catch {
+    return false;
+  }
+  if (a.ino !== 0 && b.ino !== 0) {
+    return a.dev === b.dev && a.ino === b.ino;
+  }
+  try {
+    return realpathSync(left) === realpathSync(right);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The string half of containment, shared by both twins below: true or false
+ * when the spelling settles it, `undefined` when only a case-alias check can.
+ */
+function lexicalContainment(root: string, candidate: string): boolean | undefined {
+  if (!isPathInsideDirectory(root, candidate)) return false;
+  if (
+    candidate.startsWith(root) &&
+    (candidate.length === root.length ||
+      // A filesystem root (`/`, `c:\`) ends with its own separator.
+      isPathSeparator(root.charCodeAt(root.length - 1)) ||
+      isPathSeparator(candidate.charCodeAt(root.length)))
+  ) {
+    return true;
+  }
+  return IS_CASE_INSENSITIVE_FS ? undefined : false;
+}
+
+async function isCandidateInsideRoot(root: string, candidate: string): Promise<boolean> {
+  return (
+    lexicalContainment(root, candidate) ?? isCaseAliasOfEntry(root, candidate.slice(0, root.length))
+  );
+}
+
+function isCandidateInsideRootSync(root: string, candidate: string): boolean {
+  return (
+    lexicalContainment(root, candidate) ??
+    isCaseAliasOfEntrySync(root, candidate.slice(0, root.length))
+  );
+}
+
+async function isPathWithinAllowedDirectories(
+  candidate: string,
+  allowedDirs: readonly string[],
+): Promise<boolean> {
+  for (const dir of allowedDirs) {
+    if (await isCandidateInsideRoot(dir, candidate)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isPathWithinAllowedDirectoriesSync(
+  candidate: string,
+  allowedDirs: readonly string[],
+): boolean {
+  for (const dir of allowedDirs) {
+    if (isCandidateInsideRootSync(dir, candidate)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+async function isDirectoryCaseSensitive(
+  realDir: string,
+  entries: readonly string[],
+): Promise<boolean> {
+  if (!IS_CASE_INSENSITIVE_FS) return true;
+  const seen = new Set<string>();
+  for (const entry of entries) {
+    const lower = entry.toLowerCase();
+    if (seen.has(lower)) return true;
+    seen.add(lower);
+  }
+  for (const entry of entries) {
+    const flipped = entry.replace(/[a-zA-Z]/, (c) =>
+      c === c.toLowerCase() ? c.toUpperCase() : c.toLowerCase(),
+    );
+    if (flipped !== entry) {
+      const isAlias = await isCaseAliasOfEntry(join(realDir, entry), join(realDir, flipped));
+      return !isAlias;
+    }
+  }
+  return false;
+}
+
+/**
+ * A write target that already exists is realpathed to its on-disk spelling,
+ * so a rename that changes only case (`foo.txt` -> `Foo.txt` on a
+ * case-insensitive filesystem) or only Unicode spelling (`cafe\u0301.txt` ->
+ * `caf\u00e9.txt`) resolves to the source itself. Returns the resolved target
+ * re-spelled with the requested basename when the two differ only that way;
+ * otherwise the resolved target unchanged. Parent segments are not re-spelled.
+ */
+function respellSpellingOnlyTarget(requestedPath: string, resolvedTarget: string): string {
+  const requestedName = basename(requestedPath);
+  const resolvedName = basename(resolvedTarget);
+  if (requestedName === resolvedName) return resolvedTarget;
+  return unicodeMatchKey(requestedName) === unicodeMatchKey(resolvedName)
+    ? join(dirname(resolvedTarget), requestedName)
+    : resolvedTarget;
+}
 
 export interface ValidatedPathDetails {
   requestedPath: string;
@@ -70,6 +270,8 @@ export interface ServerOptions {
   allowCwd?: boolean;
   cliAllowedDirs?: string[];
   readOnly?: boolean;
+  /** Directories to treat as read-only regardless of the allowed roots. */
+  readOnlyDirs?: string[];
 }
 
 /**
@@ -117,9 +319,10 @@ async function partitionRootsWithin(
   const dropped: string[] = [];
   for (const root of roots.map(normalizePath)) {
     const real = await projectRealPath(root, signal);
-    (real !== undefined && isPathWithinDirectories(real, normalizedBounds) ? kept : dropped).push(
-      root,
-    );
+    (real !== undefined && (await isPathWithinAllowedDirectories(real, normalizedBounds))
+      ? kept
+      : dropped
+    ).push(root);
   }
   return { kept, dropped };
 }
@@ -157,7 +360,7 @@ async function resolveRootSpellings(
   const reals = await Promise.all(roots.map((dir) => resolveRealPath(dir, signal)));
   return roots.map((root, i) => {
     const real = reals[i];
-    return { root, spellings: real && !isSamePath(real, root) ? [root, real] : [root] };
+    return { root, spellings: real && real !== root ? [root, real] : [root] };
   });
 }
 
@@ -169,6 +372,12 @@ export async function resolveAllowedDirectoriesState(
   return [...new Set(entries.flatMap((entry) => entry.spellings))];
 }
 
+/** How a walked entry rules: usable, hidden by the denylist, or out of reach. */
+export type EntryVerdict = 'ok' | 'sensitive' | 'inaccessible';
+
+/** The no-startup-root warning is logged once per process. */
+let confineWarned = false;
+
 /**
  * TOCTOU note: validation returns a plain string and the fs operation is a
  * later syscall, so a symlink swapped in between could redirect it. Reads and
@@ -178,10 +387,13 @@ export async function resolveAllowedDirectoriesState(
  * Linux with procfs; elsewhere it reads the directory by path, so the swap
  * window stays there, like the read path's non-Linux residual. Residuals: the
  * directory walker behind list and the search tools (core/glob.ts) still
- * resolves each entry by path, as the count does for a symlinked entry;
- * write paths that resolve a parent by name
- * (`rename`, `mkdir`, `rm`, `cp`) would need openat()-relative-to-dirfd, which
- * Node lacks; non-Linux skips the fd re-check.
+ * resolves each entry by path, as the count does for a symlinked entry.
+ * Name-based mutations run anchored (ADR-019): the whole-file write commit,
+ * recursive `mkdir`, single-entry delete and move borrow the validated directory as the
+ * working directory and check getcwd, on POSIX main thread only (plain `mkdir` stays path-based; `rm` falls back to the path-based delete when lstat finds no entry). Recursive
+ * delete, copy, Windows and worker threads still resolve the parent by name,
+ * which would need openat()-relative-to-dirfd that Node lacks; non-Linux skips
+ * the fd re-check.
  */
 export class PathGuard {
   private allowedDirectoriesState: string[] | undefined;
@@ -208,6 +420,7 @@ export class PathGuard {
    * the workspace roots a client declared. Relative paths never resolve
    * against these: one approval must not change what a relative path names,
    * neither in a later round of the same call nor in a later call.
+   * sunset(SEP-2577): removal trigger in docs/adr/002-legacy-protocol-paths-sunset.md.
    */
   private accessGrants: string[] = [];
   /**
@@ -217,11 +430,49 @@ export class PathGuard {
   private relativeBases:
     { entries: readonly RootSpellings[]; roots: string[]; expanded: string[] } | undefined;
   private rootBoundaries: string[] = [];
+  /**
+   * The configured read-only directories (--read-only-root / FS_READ_ONLY_DIRS),
+   * as configured, and every spelling that names them (realpath aliases too) —
+   * writes, moves, and deletes under any spelling are refused.
+   */
+  private readOnlyDirsState: string[] = [];
+  private readOnlySpellings: string[] = [];
+  // sunset(SEP-2577): removal trigger in docs/adr/002-legacy-protocol-paths-sunset.md.
+  private rootsHold: Promise<void> = Promise.resolve();
 
   private readonly options: ServerOptions | undefined;
 
   constructor(options?: ServerOptions) {
     this.options = options;
+  }
+
+  /**
+   * Hold `rootsSettled()` until `pending` settles or `timeoutMs` elapses.
+   * Never rejects: a failed or silent seed releases waiting callers so they
+   * run against whatever roots the guard already holds.
+   * sunset(SEP-2577): removal trigger in docs/adr/002-legacy-protocol-paths-sunset.md.
+   */
+  holdUntil(pending: Promise<unknown>, timeoutMs: number = ROOTS_HOLD_MS): void {
+    const settled = Promise.race([
+      pending.then(
+        () => undefined,
+        () => undefined,
+      ),
+      sleep(timeoutMs, undefined, { ref: false }),
+    ]);
+    this.rootsHold = this.rootsHold.then(() => settled);
+  }
+
+  /**
+   * Resolves once every registered roots-seed hold has settled or timed out.
+   * sunset(SEP-2577): removal trigger in docs/adr/002-legacy-protocol-paths-sunset.md.
+   */
+  async rootsSettled(): Promise<void> {
+    for (;;) {
+      const hold = this.rootsHold;
+      await hold;
+      if (this.rootsHold === hold) return;
+    }
   }
 
   /**
@@ -274,7 +525,7 @@ export class PathGuard {
     let best: string | undefined;
     for (const dir of this.getAllowedDirectories()) {
       if (
-        isPathInsideDirectory(dir, normalized) &&
+        isCandidateInsideRootSync(dir, normalized) &&
         (best === undefined || dir.length > best.length)
       ) {
         best = dir;
@@ -292,31 +543,99 @@ export class PathGuard {
     return this.rootsState ? [...this.rootsState] : [];
   }
 
+  /**
+   * The configured read-only directories, normalized. Empty when none are
+   * configured; see `isReadOnlyPath` for the per-path check.
+   */
+  getReadOnlyDirs(): string[] {
+    return [...this.readOnlyDirsState];
+  }
+
+  /**
+   * True when `path` sits inside (or equals) a configured read-only directory,
+   * matched on every spelling — the configured one and its realpath alias —
+   * so a symlinked read-only dir cannot be dodged. Containment only: it says
+   * nothing about reads, which are unaffected.
+   */
+  isReadOnlyPath(path: string): boolean {
+    return isPathWithinAllowedDirectoriesSync(normalizePath(path), this.readOnlySpellings);
+  }
+
+  /** True when `path` is inside the currently allowed directories. Containment only, no fs access. */
+  isInsideAllowed(path: string): boolean {
+    return isPathWithinAllowedDirectoriesSync(normalizePath(path), this.getAllowedDirectories());
+  }
+
   isSensitive(filePath: string): boolean {
     return this.sensitive.isSensitive(filePath);
   }
 
   /**
-   * True when a walked entry is inside the allowed directories and not sensitive,
-   * on both its requested and resolved paths. Every entry is realpath-resolved: a
-   * symlinked ancestor pointing outside the sandbox would otherwise pass the
-   * lexical check (fs.glob follows symlinks and yields external entries as
-   * non-symlink dirents). Escapes and sensitive targets throw ACCESS_DENIED and
-   * skippable errors filter the entry; anything else is fatal. The accepted
-   * TOCTOU window is documented on this class.
+   * True when relocating a directory from `from` to `to` keeps every entry's
+   * sensitive-file status. Path rules (`secrets/**`) follow the path, not the
+   * file, so an entry may neither leave nor enter the protected set; name rules
+   * match on both sides and need no help. `names` are paths relative to the
+   * directory; `requestedFrom` is the spelling the client asked for, which
+   * counts as protected too. A failed walk rejects, so callers fail closed.
    */
-  async isEntryAccessible(entryPath: string): Promise<boolean> {
-    try {
-      const { requestedPath, resolvedPath } = await this.validateExistingPathDetailed(entryPath);
-      return !this.isSensitive(requestedPath) && !this.isSensitive(resolvedPath);
-    } catch (error) {
-      if (isFsError(error)) {
-        if (SKIPPABLE_FS_CODES.has(error.code)) return false;
-        throw error;
-      }
-      if (isSkippableErrno(error)) return false;
-      throw error;
+  async relocationKeepsProtection(
+    names: AsyncIterable<string> | Iterable<string>,
+    { from, requestedFrom }: { from: string; requestedFrom?: string },
+    to: string,
+  ): Promise<boolean> {
+    for await (const name of names) {
+      const before =
+        this.isSensitive(join(from, name)) ||
+        (requestedFrom !== undefined && this.isSensitive(join(requestedFrom, name)));
+      if (before !== this.isSensitive(join(to, name))) return false;
     }
+    return true;
+  }
+
+  /**
+   * Rules on a walked entry without throwing for the expected cases. Every entry
+   * is realpath-resolved: a symlinked ancestor pointing outside the sandbox would
+   * otherwise pass the lexical check (fs.glob follows symlinks and yields
+   * external entries as non-symlink dirents). 'sensitive' means the denylist
+   * matched the requested or resolved path; 'inaccessible' covers escapes and
+   * every other error on the entry (EBUSY, EMFILE, races). Only an abort and an
+   * uninitialized guard throw. The accepted TOCTOU window is documented on
+   * this class.
+   */
+  async entryVerdict(entryPath: string): Promise<EntryVerdict> {
+    if (this.isSensitive(entryPath) || this.isSensitive(normalizePath(entryPath))) {
+      return 'sensitive';
+    }
+    try {
+      await this.validateExistingPathDetailed(entryPath);
+      return 'ok';
+    } catch (error) {
+      rethrowIfAborted(error);
+      // A server bug, not an entry the scan can skip.
+      if (!this.allowedDirectoriesState) throw error;
+      if (isFsError(error) && error.code === ErrorCode.ACCESS_DENIED) {
+        const normalized = normalizePath(entryPath);
+        if (
+          isUncOrDevicePath(normalized) &&
+          !(await isPathWithinAllowedDirectories(normalized, this.allowedDirectoriesState))
+        ) {
+          return 'inaccessible';
+        }
+        if (await this.reachesRemoteLink(normalized)) return 'inaccessible';
+        // The denylist and the out-of-root check share this code; the real path tells them apart.
+        try {
+          return this.isSensitive(await realpath(entryPath)) ? 'sensitive' : 'inaccessible';
+        } catch {
+          return 'inaccessible';
+        }
+      }
+      return 'inaccessible';
+    }
+  }
+
+  /** True when a walked entry is inside the allowed directories and not sensitive. */
+  async isEntryAccessible(entryPath: string): Promise<boolean> {
+    return (await this.entryVerdict(entryPath)) === 'ok';
   }
 
   async validateExistingPath(requestedPath: string): Promise<string> {
@@ -327,14 +646,16 @@ export class PathGuard {
   /**
    * True when a grant must never admit `targetDir` — an unsafe path (home,
    * /etc, C:\Windows, ...). Checked on the lexical path AND on the one it
-   * resolves to: `resolveAllowedDirectoriesState` pushes each root's realpath
+   * resolves to: `recomputeAllowedDirectories` pushes each root's realpath
    * into the allowed set, so a lexical-only check let a symlink or junction
    * aliasing $HOME/C:\Windows in under an innocuous name — and the confirmation
    * prompt showed the alias, not the target. A target that cannot be resolved
-   * is judged lexically; it does not exist to escape into.
+   * is judged lexically; it does not exist to escape into. A UNC or device path,
+   * or a link to one, is refused before any call that could reach the named host.
    */
   private async isUnsafeGrantTarget(targetDir: string): Promise<boolean> {
     const normalized = normalizePath(targetDir);
+    if (isUncOrDevicePath(normalized) || (await this.reachesRemoteLink(normalized))) return true;
     if (isUnsafeCwdPath(normalized)) return true;
     let resolved: string;
     try {
@@ -342,7 +663,71 @@ export class PathGuard {
     } catch {
       return false;
     }
-    return !isSamePath(resolved, normalized) && isUnsafeCwdPath(resolved);
+    return (
+      !isSamePath(resolved, normalized) &&
+      (isUnsafeCwdPath(resolved) || isUncOrDevicePath(resolved))
+    );
+  }
+
+  /**
+   * True when resolving `normalizedPath` would follow a link to a network or
+   * device path outside the roots. Windows opens a link's target to resolve it,
+   * which can connect to the named host and send the user's NTLM credentials,
+   * so this reads each link with `lstat` and `readlink`, which open no target.
+   */
+  // One lstat per path part per validation on Windows (31 us each); a scan
+  // remembers the folders it has cleared (`withLinkFreeDirs`).
+  async reachesRemoteLink(normalizedPath: string): Promise<boolean> {
+    if (!IS_WINDOWS) return false;
+    const cleared = linkFreeDirs.getStore();
+    let current = this.allowedRootContaining(normalizedPath) ?? parse(normalizedPath).root;
+    const partsOf = (from: string, to: string) => relative(from, to).split(sep).filter(Boolean);
+    let rest = partsOf(current, normalizedPath);
+    let hops = 0;
+    while (rest.length > 0) {
+      const next = join(current, rest[0] ?? '');
+      rest = rest.slice(1);
+      if (cleared?.has(next)) {
+        current = next;
+        continue;
+      }
+      let entry: Stats;
+      try {
+        entry = await lstat(next);
+      } catch {
+        return false; // Missing or unreadable: realpath reaches nothing past it.
+      }
+      if (!entry.isSymbolicLink()) {
+        // Every part from a root down to `next` was just seen not to be a link.
+        if (entry.isDirectory()) cleared?.add(next);
+        current = next;
+        continue;
+      }
+      if (++hops > MAX_SYMLINK_HOPS) return true;
+      let target: string;
+      try {
+        const raw = await readlink(next);
+        target = normalizePath(resolve(current, raw));
+        // Windows resolves a relative target from the link's real folder. `current`
+        // holds no link below its root, so only an aliased root changes the answer,
+        // and only for a target that climbs out of that root.
+        const root = this.allowedRootContaining(current);
+        if (!isAbsolute(raw) && root !== undefined && !isCandidateInsideRootSync(root, target)) {
+          target = normalizePath(resolve(await realpath(current), raw));
+        }
+      } catch {
+        return true;
+      }
+      if (
+        isUncOrDevicePath(target) &&
+        !(await isPathWithinAllowedDirectories(target, this.allowedDirectoriesState ?? []))
+      ) {
+        return true;
+      }
+      current = this.allowedRootContaining(target) ?? parse(target).root;
+      rest = [...partsOf(current, target), ...rest];
+    }
+    return false;
   }
 
   /** Walk up from a blocked path to the closest existing ancestor directory. */
@@ -371,9 +756,14 @@ export class PathGuard {
    * ACCESS_DENIED for it rather than prompt. The caller returns an
    * `input_required` result carrying exactly this set (R7), and on retry applies
    * each accepted grant via {@link applyGrant} (R8). `requestState` binds this
-   * set so a grant accepted for X cannot authorize Y (R9).
+   * set so a grant accepted for X cannot authorize Y (R9). `askedFor`, when
+   * given, receives the first path that led to each directory, so the prompt
+   * can say why a folder the caller never named is being asked for.
    */
-  async precheckAccess(paths: readonly string[]): Promise<string[]> {
+  async precheckAccess(
+    paths: readonly string[],
+    askedFor?: Map<string, string>,
+  ): Promise<string[]> {
     if (!this.allowedDirectoriesState || paths.length === 0) {
       return [];
     }
@@ -387,34 +777,44 @@ export class PathGuard {
       // user to grant the working directory it resolves under is pointless.
       if (
         isUnresolvableDrivePath(requested) ||
-        (IS_WINDOWS && getReservedDeviceNameForPath(requested) !== undefined)
+        (IS_WINDOWS &&
+          (getReservedDeviceNameForPath(requested) !== undefined ||
+            hasTrailingDotOrSpace(requested)))
       ) {
         continue;
       }
       const normalized = normalizePath(requested);
-      if (this.isSensitive(requested) || this.isSensitive(normalized)) {
+      if (await isPathWithinAllowedDirectories(normalized, allowedDirs)) {
         continue;
       }
-      if (isPathWithinDirectories(normalized, allowedDirs)) {
-        continue;
-      }
-      const targetDir = normalizePath(await this.resolveGrantTargetDir(normalized));
-      // Never offer a grant into a bare filesystem root or an unsafe path (home,
-      // /etc, C:\Windows, ...). Without FS_ROOT_BOUNDARY, isWithinBoundary returns
-      // true for everything, so this is the one guard that still rejects roots a
-      // misleading grant could reach. Mirrors the check gating --allow-cwd.
-      if (await this.isUnsafeGrantTarget(targetDir)) {
-        continue;
-      }
-      if (grantDirs.some((dir) => isSamePath(dir, targetDir))) {
-        continue;
-      }
-      if (!(await this.isWithinBoundary(targetDir))) {
+      const targetDir = await this.grantTargetFor(requested, normalized);
+      if (targetDir === undefined || grantDirs.some((dir) => isSamePath(dir, targetDir))) {
         continue;
       }
       grantDirs.push(targetDir);
+      askedFor?.set(targetDir, normalized);
     }
     return grantDirs.sort();
+  }
+
+  /**
+   * The directory a grant for this out-of-root path would add, or undefined
+   * when no grant is ever offered for it. precheckAccess offers exactly these;
+   * a denial uses the same answer to say whether a grant can help.
+   */
+  private async grantTargetFor(requested: string, normalized: string): Promise<string | undefined> {
+    if (this.isSensitive(requested) || this.isSensitive(normalized)) return undefined;
+    // The requested path itself, not only its grant directory: a file link's
+    // grant directory is its local parent, which says nothing about its target.
+    if (await this.isUnsafeGrantTarget(normalized)) return undefined;
+    const targetDir = normalizePath(await this.resolveGrantTargetDir(normalized));
+    // Never offer a grant into a bare filesystem root or an unsafe path (home,
+    // /etc, C:\Windows, ...). Without FS_ROOT_BOUNDARY, isWithinBoundary returns
+    // true for everything, so this is the one guard that still rejects roots a
+    // misleading grant could reach. Mirrors the check gating --allow-cwd.
+    if (await this.isUnsafeGrantTarget(targetDir)) return undefined;
+    if (!(await this.isWithinBoundary(targetDir))) return undefined;
+    return targetDir;
   }
 
   /**
@@ -431,6 +831,7 @@ export class PathGuard {
    * `kind` says where the grant came from: `access` for a path the user
    * approved when a tool asked, `workspace` for a root the client declared.
    * Only a workspace root becomes a place relative paths resolve.
+   * sunset(SEP-2577): removal trigger in docs/adr/002-legacy-protocol-paths-sunset.md.
    */
   async applyGrant(targetDir: string, kind: 'access' | 'workspace' = 'access'): Promise<boolean> {
     // Defense-in-depth: even a tampered/accepted grant cannot extend roots into
@@ -450,11 +851,16 @@ export class PathGuard {
       const previous = this.grantedDirectories;
       const previousAccess = this.accessGrants;
       const dir = normalizePath(targetDir);
-      this.grantedDirectories = [...previous, dir];
+      // A client re-lists its roots on every roots/list_changed: a directory
+      // already granted adds no entry, or the list grows without bound.
+      const same = (granted: string): boolean => isSamePath(granted, dir);
+      this.grantedDirectories = previous.some(same) ? previous : [...previous, dir];
       this.accessGrants =
         kind === 'access'
-          ? [...previousAccess, dir]
-          : previousAccess.filter((grant) => !isSamePath(grant, dir));
+          ? previousAccess.some(same)
+            ? previousAccess
+            : [...previousAccess, dir]
+          : previousAccess.filter((grant) => !same(grant));
       const rollBack = (): void => {
         this.grantedDirectories = previous;
         this.accessGrants = previousAccess;
@@ -469,12 +875,56 @@ export class PathGuard {
       // Verify rather than assume: a boundary that no longer covers this
       // directory would drop it in the recompute above, and reporting success
       // for a grant that did not land is exactly the failure this replaces.
-      if (isPathWithinDirectories(dir, this.getAllowedDirectories())) {
+      if (await isPathWithinAllowedDirectories(dir, this.getAllowedDirectories())) {
         return true;
       }
       rollBack();
       await this.recomputeAllowedDirectories();
       return false;
+    });
+  }
+
+  /**
+   * Make the client's latest declared workspace roots authoritative (ADR-018).
+   * The declared set becomes exactly those of `dirs` that pass the unsafe-path
+   * and boundary guards; a declared root missing from `dirs` is revoked. A
+   * user-approved access grant is never revoked: one the client names stays
+   * an access grant (not promoted), so a later omission cannot revoke it.
+   * `isCurrent` is re-checked under the lock: a superseded answer applies
+   * nothing and resolves to 0. Startup roots live in the baseline and are
+   * never touched. Resolves to the number of `dirs` now inside the allowed
+   * set.
+   * sunset(SEP-2577): removal trigger in docs/adr/002-legacy-protocol-paths-sunset.md.
+   */
+  async replaceWorkspaceRoots(
+    dirs: readonly string[],
+    isCurrent: () => boolean = () => true,
+  ): Promise<number> {
+    const accepted: string[] = [];
+    for (const dir of dirs) {
+      if ((await this.isUnsafeGrantTarget(dir)) || !(await this.isWithinBoundary(dir))) continue;
+      const normalized = normalizePath(dir);
+      if (!accepted.some((kept) => isSamePath(kept, normalized))) accepted.push(normalized);
+    }
+    return runExclusive(this, async () => {
+      if (!isCurrent()) return 0;
+      const previous = this.grantedDirectories;
+      const access = this.accessGrants;
+      const declared = accepted.filter((dir) => !access.some((grant) => isSamePath(grant, dir)));
+      this.grantedDirectories = [...access, ...declared];
+      try {
+        await this.recomputeAllowedDirectories();
+      } catch (error) {
+        // A failed recompute leaves the guard with its previous, consistent view.
+        this.grantedDirectories = previous;
+        throw error;
+      }
+      const allowed = this.getAllowedDirectories();
+      let count = 0;
+      for (const dir of dirs) {
+        if (await isPathWithinAllowedDirectories(normalizePath(dir), allowed)) count += 1;
+      }
+      return count;
     });
   }
 
@@ -490,11 +940,14 @@ export class PathGuard {
     return kept.length > 0;
   }
 
-  private validateAccess(requestedPath: string): {
+  private async validateAccess(
+    requestedPath: string,
+    allowSensitive = false,
+  ): Promise<{
     normalizedRequested: string;
     allowedDirs: string[];
     accessDeniedHint: string;
-  } {
+  }> {
     if (!this.allowedDirectoriesState) {
       throw new FsError(
         ErrorCode.UNKNOWN,
@@ -506,7 +959,7 @@ export class PathGuard {
     if (!IS_WINDOWS && isWindowsDrivePath(requestedPath)) {
       throw new FsError(
         ErrorCode.INVALID_INPUT,
-        `Windows-style path received on a POSIX host (${process.platform}). Use a POSIX path, such as one under an allowed root.`,
+        `Windows-style path received on a POSIX host (${process.platform}). Use a POSIX path under an allowed root.`,
         requestedPath,
         undefined,
         'Run list_roots to see the allowed directories.',
@@ -516,6 +969,14 @@ export class PathGuard {
       throw new FsError(
         ErrorCode.INVALID_INPUT,
         'Drive-relative paths are not allowed. Use C:\\path or C:/path instead of C:path.',
+        requestedPath,
+      );
+    }
+    // Streams are a Windows-only syntax; on POSIX `a:b.txt` is an ordinary name.
+    if (IS_WINDOWS && hasAlternateDataStream(requestedPath)) {
+      throw new FsError(
+        ErrorCode.INVALID_INPUT,
+        "NTFS alternate data streams are not supported. Remove the ':stream' suffix from the path.",
         requestedPath,
       );
     }
@@ -532,22 +993,65 @@ export class PathGuard {
     const normalizedRequested = normalizePath(requestedPath);
     const allowedDirs = this.allowedDirectoriesState;
 
+    // Judge only the part below the root: a root folder named `proj ` exists
+    // and the user chose it.
+    if (IS_WINDOWS) {
+      const root = allowedDirs
+        .filter((dir) => isPathInsideDirectory(dir, normalizedRequested))
+        .reduce((a, b) => (b.length > a.length ? b : a), '');
+      if (hasTrailingDotOrSpace(normalizedRequested.slice(root.length))) {
+        throw new FsError(
+          ErrorCode.INVALID_INPUT,
+          'A path component ends in a dot or a space. Windows programs strip such names or cannot open them. Remove the trailing character.',
+          requestedPath,
+        );
+      }
+    }
+
     const accessDeniedHint =
       allowedDirs.length > 0
         ? `Allowed: ${allowedDirs.join(', ')}`
         : 'No allowed directories configured.';
 
-    if (!isPathWithinDirectories(normalizedRequested, allowedDirs)) {
+    if (!(await isPathWithinAllowedDirectories(normalizedRequested, allowedDirs))) {
       // Out of root. The access-grant `input_required` round-trip is driven by
       // the executor's pre-check (precheckAccess) BEFORE the operation runs, so
       // by the time validation reaches here any grantable out-of-root path has
       // already been accepted and added to the allowed set. A path still out of
       // root here was either declined, ungrantable (outside FS_ROOT_BOUNDARY), or
       // never pre-checked — fail closed.
-      this.throwAccessDenied(requestedPath, accessDeniedHint);
+      if (isUncOrDevicePath(normalizedRequested)) {
+        this.throwRemoteDenied(
+          requestedPath,
+          `${accessDeniedHint} Network and device paths are never granted. Configure the share as a root.`,
+        );
+      }
+      const refused = refusedGrants.getStore();
+      if (refused && (await isPathWithinAllowedDirectories(normalizedRequested, refused.dirs))) {
+        // ACCESS_DENIED, not CANCELLED: rethrowIfAborted reads CANCELLED as the
+        // whole call stopping, and only this path was refused.
+        this.throwAccessDenied(
+          requestedPath,
+          `The access grant for its folder was ${refused.answer}.`,
+          'Do not retry unless the person asks for it.',
+        );
+      }
+      // Grant advice only where precheckAccess would offer one; if the check
+      // itself fails, keep the general advice rather than mask the denial.
+      const grantable = await this.grantTargetFor(requestedPath, normalizedRequested).then(
+        (dir) => dir !== undefined,
+        () => true,
+      );
+      this.throwAccessDenied(
+        requestedPath,
+        accessDeniedHint,
+        grantable ? OUTSIDE_ROOTS_SUGGESTION : NO_GRANT_SUGGESTION,
+      );
     }
-    this.assertNotSensitiveFile(requestedPath, requestedPath);
-    this.assertNotSensitiveFile(normalizedRequested, requestedPath);
+    if (!allowSensitive) {
+      this.assertNotSensitiveFile(requestedPath, requestedPath);
+      this.assertNotSensitiveFile(normalizedRequested, requestedPath);
+    }
 
     return {
       normalizedRequested,
@@ -573,8 +1077,8 @@ export class PathGuard {
           normalizedRequested,
         );
         if (
-          !isPathWithinDirectories(realAncestor, allowedDirs) ||
-          !isPathWithinDirectories(resolvedTarget, allowedDirs)
+          !(await isPathWithinAllowedDirectories(realAncestor, allowedDirs)) ||
+          !(await isPathWithinAllowedDirectories(resolvedTarget, allowedDirs))
         ) {
           this.throwAccessDenied(requestedPath, accessDeniedHint);
         }
@@ -584,6 +1088,21 @@ export class PathGuard {
         if (isFsError(ancestorErr)) {
           throw ancestorErr;
         }
+      }
+
+      // Runs after the ancestor check, so a dangling link out of the roots is still ACCESS_DENIED.
+      const isDanglingLink = await lstat(normalizedRequested).then(
+        (stats) => stats.isSymbolicLink(),
+        () => false,
+      );
+      if (isDanglingLink) {
+        throw new FsError(
+          ErrorCode.NOT_FOUND,
+          'Broken symbolic link: its target does not exist',
+          requestedPath,
+          error,
+          'Delete the link, or create its target.',
+        );
       }
 
       throw new FsError(ErrorCode.NOT_FOUND, 'Path not found', requestedPath, error);
@@ -600,7 +1119,9 @@ export class PathGuard {
 
   async validateExistingPathDetailed(requestedPath: string): Promise<ValidatedPathDetails> {
     const { normalizedRequested, allowedDirs, accessDeniedHint } =
-      this.validateAccess(requestedPath);
+      await this.validateAccess(requestedPath);
+
+    await this.assertNoRemoteLink(normalizedRequested, requestedPath, accessDeniedHint);
 
     let spelled = normalizedRequested;
     let realPath: string;
@@ -638,7 +1159,7 @@ export class PathGuard {
 
     const normalizedReal = normalizePath(realPath);
 
-    if (!isPathWithinDirectories(normalizedReal, allowedDirs)) {
+    if (!(await isPathWithinAllowedDirectories(normalizedReal, allowedDirs))) {
       this.throwAccessDenied(requestedPath, accessDeniedHint);
     }
 
@@ -681,10 +1202,11 @@ export class PathGuard {
       return pathValue;
     }
     const roots = this.getRoots();
-    if (roots.length === 0) {
+    const [root] = roots;
+    if (root === undefined) {
       throw new FsError(
         ErrorCode.ACCESS_DENIED,
-        'No roots configured. Use the roots tool or --allow-cwd.',
+        'No roots configured. Use list_roots or --allow-cwd.',
       );
     }
     if (roots.length > 1) {
@@ -692,10 +1214,6 @@ export class PathGuard {
         ErrorCode.INVALID_INPUT,
         'Multiple roots configured. Provide an explicit path.',
       );
-    }
-    const root = roots[0];
-    if (!root) {
-      throw new FsError(ErrorCode.ACCESS_DENIED, 'Workspace root is unexpectedly undefined');
     }
     return root;
   }
@@ -727,7 +1245,7 @@ export class PathGuard {
         requested.trim().length === 0 ||
         isUnresolvableDrivePath(requested) ||
         isAbsolute(expandHome(requested)) ||
-        isPathWithinDirectories(normalizePath(requested), bases.expanded)
+        (await isPathWithinAllowedDirectories(normalizePath(requested), bases.expanded))
       ) {
         continue;
       }
@@ -762,7 +1280,7 @@ export class PathGuard {
     throw new FsError(
       ErrorCode.INVALID_INPUT,
       existing.length === 0
-        ? `Relative path exists under none of the ${String(roots.length)} roots, so it names no one file. Pass an absolute path under one of: ${roots.join(', ')}.`
+        ? `Relative path exists under none of the ${String(roots.length)} roots. Pass an absolute path under one of: ${roots.join(', ')}.`
         : `Relative path exists under more than one root: ${existing.join(', ')}. Pass the absolute path you mean.`,
       requested,
     );
@@ -791,7 +1309,7 @@ export class PathGuard {
     for (const entry of bases?.entries ?? []) {
       for (const spelling of entry.spellings) {
         if (
-          isPathInsideDirectory(spelling, walked) &&
+          isCandidateInsideRootSync(spelling, walked) &&
           (found === undefined || spelling.length > found.spelling.length)
         ) {
           found = { root: entry.root, spelling };
@@ -827,7 +1345,7 @@ export class PathGuard {
         // Mirrors resolveRelativePaths: a spelling that lands inside a root
         // from the working directory resolves there, so it must land here.
         const fromCwd = normalizePath(rel);
-        if (isPathWithinDirectories(fromCwd, allowed)) {
+        if (isPathWithinAllowedDirectoriesSync(fromCwd, allowed)) {
           return isSamePath(fromCwd, absolutePath) ? rel : absolutePath;
         }
         return severalRoots ? absolutePath : rel;
@@ -841,7 +1359,30 @@ export class PathGuard {
     // previous IS_WINDOWS-only fold left darwin doing exact-case compares here
     // while isPathInsideDirectory folded — a root matched case-insensitively
     // everywhere else was missed.
-    return this.getAllowedDirectories().some((dir) => isSamePath(dir, normalizedPath));
+    return this.getAllowedDirectories().some(
+      (dir) => dir === normalizedPath || isCaseAliasOfEntrySync(dir, normalizedPath),
+    );
+  }
+
+  /**
+   * Refuse a mutation of a path inside a configured read-only directory
+   * (--read-only-root / FS_READ_ONLY_DIRS). Called on a RESOLVED spelling
+   * only, never the raw request, so a symlink in a writable root cannot
+   * smuggle a write into a read-only one. Throws from
+   * `validatePathForDelete` are swallowed where it serves as a probe
+   * (`resolveTransferDestination`'s `.catch(() => undefined)`,
+   * `entryLockKey`) — by design; the write-side validation still denies
+   * those calls.
+   */
+  assertWritable(path: string): void {
+    const normalized = normalizePath(path);
+    if (!this.isReadOnlyPath(normalized)) return;
+    const ro = this.readOnlySpellings.find((dir) => isCandidateInsideRootSync(dir, normalized));
+    throw new FsError(
+      ErrorCode.ACCESS_DENIED,
+      `Read-only root: ${path} is inside ${ro ?? 'a read-only root'}. Writes, moves, and deletes are refused there. Set by --read-only-root, FS_READ_ONLY_DIRS, or the Read-only folders setting in the Claude Desktop extension.`,
+      path,
+    );
   }
 
   // Checks ONLY the sensitive-file denylist. Root containment and symlink
@@ -850,19 +1391,49 @@ export class PathGuard {
     if (this.isSensitive(checkPath)) {
       throw new FsError(
         ErrorCode.ACCESS_DENIED,
-        'Sensitive file blocked by the server denylist. To unblock one built-in secret-file pattern, restart the server with --allow <pattern> (or FS_ALLOWLIST); --allow-sensitive (or FS_ALLOW_SENSITIVE=1) turns the whole built-in list off. Paths blocked with --deny or FS_DENYLIST stay blocked.',
+        'Sensitive file blocked by the server denylist. To unblock one built-in pattern, restart with --allow <pattern> (or FS_ALLOWLIST), or add it to the Unblocked secret files setting in the Claude Desktop extension. Outside the extension, --allow-sensitive (or FS_ALLOW_SENSITIVE=1) turns off the whole built-in list. Paths blocked by --deny, FS_DENYLIST, or the Extra blocked files setting stay blocked.',
         requestedPath,
       );
     }
   }
 
-  private throwAccessDenied(requestedPath: string, hint?: string): never {
+  private throwAccessDenied(
+    requestedPath: string,
+    hint?: string,
+    suggestion = OUTSIDE_ROOTS_SUGGESTION,
+  ): never {
     throw new FsError(
       ErrorCode.ACCESS_DENIED,
       hint ? `Outside allowed directories. ${hint}` : 'Outside allowed directories.',
       requestedPath,
+      undefined,
+      suggestion,
     );
   }
+
+  /** A network or device path: a grant cannot admit it, so `hint` carries the remedy. */
+  private throwRemoteDenied(requestedPath: string, hint: string): never {
+    throw new FsError(
+      ErrorCode.ACCESS_DENIED,
+      `Outside allowed directories. ${hint}`,
+      requestedPath,
+    );
+  }
+
+  /** Refuses a path that follows a link to a network or device path. */
+  private async assertNoRemoteLink(
+    normalizedPath: string,
+    requestedPath: string,
+    accessDeniedHint: string,
+  ): Promise<void> {
+    if (await this.reachesRemoteLink(normalizedPath)) {
+      this.throwRemoteDenied(
+        requestedPath,
+        `${accessDeniedHint} A link on this path points at a network or device path.`,
+      );
+    }
+  }
+
   private async resolveNearestExistingAncestor(
     requestedPath: string,
     currentPath: string,
@@ -891,13 +1462,13 @@ export class PathGuard {
             }
             const allowedDirs = this.getAllowedDirectories();
             const linkParent = normalizePath(await realpath(dirname(current)));
-            if (!isPathWithinDirectories(linkParent, allowedDirs)) {
+            if (!(await isPathWithinAllowedDirectories(linkParent, allowedDirs))) {
               this.throwAccessDenied(requestedPath);
             }
             const target = await readlink(current);
             const resolvedTarget = isAbsolute(target) ? target : resolve(linkParent, target);
             const normalizedTarget = normalizePath(resolvedTarget);
-            if (!isPathWithinDirectories(normalizedTarget, allowedDirs)) {
+            if (!(await isPathWithinAllowedDirectories(normalizedTarget, allowedDirs))) {
               this.throwAccessDenied(requestedPath);
             }
             current =
@@ -955,6 +1526,7 @@ export class PathGuard {
     accessDeniedHint: string,
     requestedPath: string,
     resolveLast = true,
+    allowSensitive = false,
   ): Promise<string | undefined> {
     const root = this.allowedRootContaining(normalized);
     if (root === undefined || !mayHaveEquivalentSpelling(normalized.slice(root.length))) {
@@ -974,7 +1546,7 @@ export class PathGuard {
       }
     }
     // An ancestor that resolves out of the roots is the caller's to refuse.
-    if (!isPathWithinDirectories(real, allowedDirs)) return undefined;
+    if (!(await isPathWithinAllowedDirectories(real, allowedDirs))) return undefined;
 
     const spelled: string[] = [];
     for (const [index, name] of missing.entries()) {
@@ -983,20 +1555,23 @@ export class PathGuard {
         // The scan must not reveal what the denylist hides: a name it covers
         // under the resolved parent is refused as the exact spelling is, and
         // a directory `list` would refuse is never read.
-        this.assertNotSensitiveFile(join(real, ...missing.slice(index)), requestedPath);
+        if (!allowSensitive) {
+          this.assertNotSensitiveFile(join(real, ...missing.slice(index)), requestedPath);
+        }
         if (this.isSensitive(real)) break;
-        onDisk = await this.findEquivalentEntry(real, name, requestedPath);
+        onDisk = await this.findEquivalentEntry(real, name, requestedPath, allowSensitive);
       }
       if (onDisk === undefined) break;
       spelled.push(onDisk);
       if (!resolveLast && index === missing.length - 1) break;
+      await this.assertNoRemoteLink(join(ancestor, ...spelled), requestedPath, accessDeniedHint);
       try {
         real = normalizePath(await realpath(join(ancestor, ...spelled)));
       } catch {
         // Missing as typed, or a dangling link: the caller's checks judge it.
         break;
       }
-      if (!isPathWithinDirectories(real, allowedDirs)) {
+      if (!(await isPathWithinAllowedDirectories(real, allowedDirs))) {
         this.throwAccessDenied(requestedPath, accessDeniedHint);
       }
     }
@@ -1014,6 +1589,7 @@ export class PathGuard {
     realDir: string,
     name: string,
     requestedPath: string,
+    allowSensitive = false,
   ): Promise<string | undefined> {
     let entries: string[];
     try {
@@ -1022,38 +1598,57 @@ export class PathGuard {
       return undefined;
     }
     if (entries.includes(name)) return name;
-    const key = unicodeMatchKey(name);
-    const matches = entries.filter((entry) => unicodeMatchKey(entry) === key);
+    const isCaseSensitive = await isDirectoryCaseSensitive(realDir, entries);
+    const key = isCaseSensitive ? unicodeMatchKeyExactCase(name) : unicodeMatchKey(name);
+    const matches = entries.filter(
+      (entry) =>
+        (isCaseSensitive ? unicodeMatchKeyExactCase(entry) : unicodeMatchKey(entry)) === key,
+    );
     // A match the denylist covers is refused here, as a lone one would be by
     // the caller, so the ambiguity error below never lists a hidden name.
-    for (const match of matches) this.assertNotSensitiveFile(join(realDir, match), requestedPath);
+    if (!allowSensitive) {
+      for (const match of matches) this.assertNotSensitiveFile(join(realDir, match), requestedPath);
+    }
     if (matches.length > 1) {
       throw new FsError(
         ErrorCode.INVALID_INPUT,
-        `Ambiguous Unicode path component "${name}": ${String(matches.length)} entries in ${realDir} match it (${matches.map(escapeNonAscii).join(', ')}). Pass the exact name, using \\u escapes for the characters shown that way.`,
+        `Ambiguous Unicode path component "${name}": ${String(matches.length)} entries in ${realDir} match it (${matches.map(escapeNonAscii).join(', ')}). Pass the exact name, with \\u escapes where shown.`,
         requestedPath,
       );
     }
     return matches[0];
   }
 
-  async validatePathForWrite(requestedPath: string): Promise<string> {
-    const { normalizedRequested, allowedDirs, accessDeniedHint } =
-      this.validateAccess(requestedPath);
+  validatePathForWrite(requestedPath: string): Promise<string> {
+    return boundedValidation(this.#validatePathForWrite(requestedPath, false));
+  }
+
+  /** Checks mapped transfer entries without changing the existing treatment of sensitive child names. */
+  validateTransferPathForWrite(requestedPath: string): Promise<string> {
+    return boundedValidation(this.#validatePathForWrite(requestedPath, true));
+  }
+
+  async #validatePathForWrite(requestedPath: string, allowSensitive: boolean): Promise<string> {
+    const { normalizedRequested, allowedDirs, accessDeniedHint } = await this.validateAccess(
+      requestedPath,
+      allowSensitive,
+    );
+
+    await this.assertNoRemoteLink(normalizedRequested, requestedPath, accessDeniedHint);
 
     let { realAncestor, resolvedTarget } = await this.resolveNearestExistingAncestor(
       requestedPath,
       normalizedRequested,
     );
-    const assertInside = (): void => {
+    const assertInside = async (): Promise<void> => {
       if (
-        !isPathWithinDirectories(realAncestor, allowedDirs) ||
-        !isPathWithinDirectories(resolvedTarget, allowedDirs)
+        !(await isPathWithinAllowedDirectories(realAncestor, allowedDirs)) ||
+        !(await isPathWithinAllowedDirectories(resolvedTarget, allowedDirs))
       ) {
         this.throwAccessDenied(requestedPath, accessDeniedHint);
       }
     };
-    assertInside();
+    await assertInside();
     // Part of it is not on disk as typed; it may be under another Unicode
     // spelling (#101). A followed link may also name a missing target spelled
     // differently on disk, and respelling a parent can expose such a link, so
@@ -1061,7 +1656,14 @@ export class PathGuard {
     let candidate = normalizedRequested;
     for (let round = 0; realAncestor !== resolvedTarget && round < MAX_SYMLINK_HOPS; round++) {
       const respelled =
-        (await this.respellMissing(candidate, allowedDirs, accessDeniedHint, requestedPath)) ??
+        (await this.respellMissing(
+          candidate,
+          allowedDirs,
+          accessDeniedHint,
+          requestedPath,
+          true,
+          allowSensitive,
+        )) ??
         (isSamePath(resolvedTarget, candidate)
           ? undefined
           : await this.respellMissing(
@@ -1069,25 +1671,58 @@ export class PathGuard {
               allowedDirs,
               accessDeniedHint,
               requestedPath,
+              true,
+              allowSensitive,
             ));
       if (respelled === undefined) break;
-      this.assertNotSensitiveFile(respelled, requestedPath);
+      if (!allowSensitive) this.assertNotSensitiveFile(respelled, requestedPath);
       ({ realAncestor, resolvedTarget } = await this.resolveNearestExistingAncestor(
         requestedPath,
         respelled,
       ));
-      assertInside();
+      await assertInside();
       candidate = respelled;
     }
     // Re-check the resolved target: a symlink inside an allowed root may point
     // at a sensitive file. Writing through such a link must be blocked too.
-    this.assertNotSensitiveFile(resolvedTarget, requestedPath);
+    if (!allowSensitive) this.assertNotSensitiveFile(resolvedTarget, requestedPath);
+    this.assertWritable(resolvedTarget);
     return resolvedTarget;
   }
 
-  async validatePathForDelete(requestedPath: string): Promise<string> {
+  /**
+   * Where each root's own entry sits: its parent's real path plus its name.
+   * With /alias -> /real, a root at /alias/sub/proj that is missing or a link
+   * has no allowed spelling under /real/sub, the path a delete resolves to.
+   */
+  private async rootEntrySpellings(): Promise<string[]> {
+    const entries: string[] = [];
+    for (const root of this.getRoots()) {
+      const realParent = await projectRealPath(dirname(root));
+      if (realParent !== undefined) entries.push(join(realParent, basename(root)));
+    }
+    return entries;
+  }
+
+  /**
+   * `allowReadOnly` skips the read-only-dir refusal. Callers reach it only
+   * through GuardedFileSystem's `probe` kind (the read-only-probe rule in
+   * `GUARD_REGIME`, src/core/fs.ts): everything else — containment, symlink
+   * resolution, the sensitive denylist — still applies.
+   */
+  validatePathForDelete(
+    requestedPath: string,
+    opts?: { allowReadOnly?: boolean },
+  ): Promise<string> {
+    return boundedValidation(this.#validatePathForDelete(requestedPath, opts));
+  }
+
+  async #validatePathForDelete(
+    requestedPath: string,
+    opts?: { allowReadOnly?: boolean },
+  ): Promise<string> {
     const { normalizedRequested, allowedDirs, accessDeniedHint } =
-      this.validateAccess(requestedPath);
+      await this.validateAccess(requestedPath);
 
     // A workspace root is refused here, before the parent-containment check
     // below reaches for a parent that is out-of-root by construction and
@@ -1102,6 +1737,10 @@ export class PathGuard {
         requestedPath,
       );
     }
+
+    // The parent only, so the link itself stays deletable. Before the lstat below,
+    // which follows a link in the parent; respellMissing checks what it re-spells.
+    await this.assertNoRemoteLink(dirname(normalizedRequested), requestedPath, accessDeniedHint);
 
     // Probe the final component before the parent, so a target that is not on
     // disk as typed can be re-spelled (#101) before either is checked.
@@ -1135,12 +1774,19 @@ export class PathGuard {
     }
     const normalizedRealParent = normalizePath(realParent);
 
-    if (!isPathWithinDirectories(normalizedRealParent, allowedDirs)) {
+    if (!(await isPathWithinAllowedDirectories(normalizedRealParent, allowedDirs))) {
       this.throwAccessDenied(requestedPath, accessDeniedHint);
     }
 
-    // A target that does not exist needs only the parent check above.
-    if (stats === undefined) return target;
+    // A target that does not exist needs only the parent check above. It does
+    // not exist to realpath, so the read-only check spells it through the
+    // validated real parent — a symlinked ancestor cannot alias its way past.
+    if (stats === undefined) {
+      if (!opts?.allowReadOnly) {
+        this.assertWritable(join(normalizedRealParent, basename(target)));
+      }
+      return target;
+    }
     // For deletion, we ONLY block if the real target is outside the sandbox
     // IF the target is NOT a symlink. Deleting a symlink is safe even if it
     // points outside.
@@ -1152,52 +1798,150 @@ export class PathGuard {
       const link = join(normalizedRealParent, basename(target));
       this.assertNotSensitiveFile(target, requestedPath);
       this.assertNotSensitiveFile(link, requestedPath);
+      if (!opts?.allowReadOnly) {
+        this.assertWritable(link);
+        if ((await this.rootEntrySpellings()).some((entry) => isSamePath(entry, link))) {
+          throw new FsError(
+            ErrorCode.ACCESS_DENIED,
+            'Deleting a workspace root directory is not allowed',
+            requestedPath,
+          );
+        }
+      }
       return link;
     }
 
     // Not a symlink: resolve to catch path escapes (e.g. /allowed/dir/../../etc)
-    // and block sensitive files. A probe failure (ENOENT and friends) falls
-    // back to the parent check, which is sufficient for a path that does not
-    // exist.
+    // and block sensitive files. An entry that vanished since the lstat is a
+    // missing target; any other failure is refused, because the checks below
+    // cannot run on an entry that will not resolve.
     let realTarget: string;
     try {
       realTarget = normalizePath(await realpath(target));
-    } catch {
+    } catch (error) {
+      if (!isNotFoundErrno(error)) {
+        throw new FsError(
+          classifyCauseChain(error).code,
+          'Cannot access path',
+          requestedPath,
+          error instanceof Error ? error : undefined,
+        );
+      }
+      if (!opts?.allowReadOnly) {
+        this.assertWritable(join(normalizedRealParent, basename(target)));
+      }
       return target;
     }
-    if (!isPathWithinDirectories(realTarget, allowedDirs)) {
+    if (!(await isPathWithinAllowedDirectories(realTarget, allowedDirs))) {
       this.throwAccessDenied(requestedPath, accessDeniedHint);
     }
     this.assertNotSensitiveFile(realTarget, requestedPath);
+    if (!opts?.allowReadOnly) {
+      this.assertWritable(realTarget);
+      // Deleting a directory removes every read-only dir inside it without any
+      // single path landing in one; the same goes for moving it (a move is a
+      // delete of its source). Dir-scoped: a plain file beside a read-only
+      // subtree is unaffected.
+      if (stats.isDirectory()) {
+        // Excludes the root itself: delete.ts names that case, as "workspace root".
+        const root = [...allowedDirs, ...(await this.rootEntrySpellings())].find(
+          (dir) => !isSamePath(realTarget, dir) && isPathInsideDirectory(realTarget, dir),
+        );
+        if (root !== undefined) {
+          throw new FsError(
+            ErrorCode.ACCESS_DENIED,
+            `Allowed root inside: ${realTarget} contains ${root}. Deletes and moves of a parent directory are refused there.`,
+            requestedPath,
+          );
+        }
+        const inside = this.readOnlySpellings.find((dir) => isPathInsideDirectory(realTarget, dir));
+        if (inside !== undefined) {
+          throw new FsError(
+            ErrorCode.ACCESS_DENIED,
+            `Read-only root inside: ${realTarget} contains ${inside}. Deletes and moves of a parent directory are refused there. Set by --read-only-root, FS_READ_ONLY_DIRS, or the Read-only folders setting in the Claude Desktop extension.`,
+            requestedPath,
+          );
+        }
+      }
+    }
     return realTarget;
+  }
+
+  /**
+   * Where a move, copy or rename of `source` to `destination` acts, and what
+   * kind of transfer it is. `source.entry` is what the operation moves (a link
+   * is the link) and `source.landing` where it lands (a link's target, or the
+   * entry itself when that cannot be named); the caller derives both, since a
+   * copy moves its landing and a move verifies it through a descriptor.
+   *
+   * A destination naming the source's own entry in another case or Unicode
+   * spelling is a respelling of that entry, acted on under the requested
+   * name: of the link itself when the source is a link, which the landing
+   * resolved to its target. A destination landing on the source, in either
+   * direction (a link onto its target, or onto a separate link to it), is a
+   * self-move: acting on it would replace that file with the link, or the
+   * link with its target. Throws as `validatePathForWrite` does.
+   */
+  async resolveTransferDestination(
+    destination: string,
+    source: { readonly entry: string; readonly landing: string },
+  ): Promise<{ readonly destination: string; readonly kind: TransferKind }> {
+    let landing = await this.validatePathForWrite(destination);
+    const entry = await this.validatePathForDelete(destination).catch(() => undefined);
+    const sameEntry =
+      entry !== undefined &&
+      (isSamePath(entry, source.entry) || (await isCaseAliasOfEntry(entry, source.entry)));
+    if (sameEntry) landing = respellSpellingOnlyTarget(destination, source.entry);
+    const resolvedSource = resolve(source.landing);
+    const resolvedDest = resolve(landing);
+    const isSelf = sameEntry
+      ? resolvedDest === resolve(source.entry)
+      : resolvedSource === resolvedDest;
+    // Only a destination naming the source's own entry is renamed in place:
+    // onto a separate `a\u202fb.txt`, a move of `a\u00a0b.txt` is an overwrite.
+    const kind: TransferKind = isSelf
+      ? 'self'
+      : sameEntry || isSamePath(resolvedSource, resolvedDest)
+        ? 'respelling'
+        : 'distinct';
+    return { destination: landing, kind };
+  }
+
+  /**
+   * The lock key of a path an operation moves away: its entry, so a link is
+   * locked as the link, not its target. A path whose entry cannot be named (a
+   * dry-run intermediate whose parent is gone) is keyed by its landing.
+   */
+  async entryLockKey(path: string): Promise<string> {
+    return this.validatePathForDelete(path).catch(() => this.validatePathForWrite(path));
   }
 
   async recomputeAllowedDirectories(): Promise<void> {
     const cliAllowedDirs = normalizeAllowedDirectories(this.options?.cliAllowedDirs ?? []);
 
     // Parse allowed directories from environment variable
-    const allowMissing =
-      cli.allowMissingRoots ??
-      parseTrueEnvFlag(process.env['FS_ALLOW_MISSING_ROOTS'], 'FS_ALLOW_MISSING_ROOTS');
+    const allowMissing = getAllowMissingRoots();
     const envAllowedDirs = await resolveConfiguredDirs('FS_ALLOWED_DIRS', { allowMissing });
 
     // Parse FS_ROOT_BOUNDARY (the --root-boundary flag beats the env var)
+    const rawBoundary = getRootBoundary();
     const boundaries = await resolveConfiguredDirs('FS_ROOT_BOUNDARY', {
       resolveReal: true,
-      ...(cli.rootBoundary !== undefined ? { rawValue: cli.rootBoundary } : {}),
+      ...(rawBoundary !== undefined ? { rawValue: rawBoundary } : {}),
     });
 
     const allowCwd = Boolean(this.options?.allowCwd);
     const allowCwdDirs: string[] = [];
     if (allowCwd) {
       let cwd = normalizePath(process.cwd());
-      const walkCwd =
-        cli.allowCwdWalk ?? parseTrueEnvFlag(process.env['FS_ALLOW_CWD_WALK'], 'FS_ALLOW_CWD_WALK');
+      const walkCwd = getAllowCwdWalk();
       if (walkCwd) {
-        cwd = await findProjectRoot(cwd, [...boundaries, homedir()]);
+        const home = normalizePath(homedir());
+        const walkCeiling = [...boundaries, ...(isPathInsideDirectory(home, cwd) ? [home] : [])];
+        cwd = await findProjectRoot(cwd, walkCeiling);
       }
       if (isUnsafeCwdPath(cwd)) {
-        Logger.warn(`Skipped adding unsafe current working directory to allowed list: ${cwd}`);
+        Logger.warn(`Skipped unsafe current working directory as a root: ${cwd}`);
       } else {
         allowCwdDirs.push(cwd);
       }
@@ -1220,9 +1964,80 @@ export class PathGuard {
         .kept;
     }
 
+    // --confine-roots: grants answer to the startup roots, never narrowing them.
+    let grantBounds = boundaries;
+    if (getConfineRoots()) {
+      if (baseline.length === 0) {
+        if (!confineWarned) {
+          confineWarned = true;
+          Logger.warn('--confine-roots has no effect without a startup root');
+        }
+      } else {
+        grantBounds = (await resolveRootSpellings(baseline, signal)).flatMap(
+          (entry) => entry.spellings,
+        );
+        grantsToInclude = (await partitionRootsWithin(this.grantedDirectories, grantBounds, signal))
+          .kept;
+      }
+    }
+
     const combined = [...baseline, ...grantsToInclude];
+    // Read-only dirs (--read-only-root / FS_READ_ONLY_DIRS): CLI values and
+    // the environment are unioned, like the allowed roots, and realpathed so
+    // every spelling names them. Deliberately NOT filtered by FS_ROOT_BOUNDARY:
+    // a dir outside every boundary denies nothing new, since paths there are
+    // already refused.
+    const cliReadOnlyDirs = this.options?.readOnlyDirs ?? [];
+    for (const dir of cliReadOnlyDirs) {
+      if (dir.trim() !== dir) {
+        throw new FsError(
+          ErrorCode.INVALID_INPUT,
+          `Read-only directory paths must not have leading or trailing whitespace: ${dir}`,
+          dir,
+        );
+      }
+    }
+    const rawEnvReadOnlyDirs = process.env['FS_READ_ONLY_DIRS'];
+    for (const dir of rawEnvReadOnlyDirs?.split(delimiter) ?? []) {
+      if (dir.trim() !== dir) {
+        throw new FsError(
+          ErrorCode.INVALID_INPUT,
+          `FS_READ_ONLY_DIRS entries must not have leading or trailing whitespace: ${dir}`,
+          dir,
+        );
+      }
+    }
+    const envReadOnlyDirs = await resolveConfiguredDirs('FS_READ_ONLY_DIRS', {
+      allowMissing: true,
+    });
+    const readOnlyCombined = normalizeAllowedDirectories([...cliReadOnlyDirs, ...envReadOnlyDirs]);
+    const readOnlySpellings = new Set(
+      await resolveAllowedDirectoriesState(readOnlyCombined, signal),
+    );
+    // A missing read-only dir keeps only its configured spelling unless it is
+    // projected through its nearest existing ancestor, the way roots are
+    // (`projectRealPath`): with `/alias -> /workspace`, the configured
+    // `/alias/refs` must also cover the `/workspace/refs` a write resolves to.
+    for (const readOnlyDir of readOnlyCombined) {
+      const projected = await projectRealPath(readOnlyDir, signal);
+      if (projected !== undefined) readOnlySpellings.add(projected);
+    }
+    // A read-only dir that is not an allowed root, inside one, or containing
+    // one denies nothing: every path it could refuse is already out of root.
+    // That is almost always a typo — warn, so the root the operator meant
+    // does not silently stay writable.
+    for (const readOnlyDir of readOnlyCombined) {
+      const covered = combined.some(
+        (root) =>
+          isSamePath(root, readOnlyDir) ||
+          isPathInsideDirectory(root, readOnlyDir) ||
+          isPathInsideDirectory(readOnlyDir, root),
+      );
+      if (!covered) Logger.warn(`Read-only root matches no allowed root: ${readOnlyDir}`);
+    }
     const spellings = await resolveRootSpellings(combined, signal);
     const nextState = [...new Set(spellings.flatMap((entry) => entry.spellings))];
+    // sunset(SEP-2577): removal trigger in docs/adr/002-legacy-protocol-paths-sunset.md.
     // A configured root stays a base even when it was also granted.
     const accessGrants = this.accessGrants;
     const bases = spellings.filter(
@@ -1233,7 +2048,9 @@ export class PathGuard {
     // Commit boundaries and the allowed set together, after every await has
     // resolved, so a rejecting recompute leaves the guard's previous,
     // consistent view intact.
-    this.rootBoundaries = boundaries;
+    this.rootBoundaries = grantBounds;
+    this.readOnlyDirsState = readOnlyCombined;
+    this.readOnlySpellings = [...readOnlySpellings];
     this.initialize(nextState, combined, bases);
   }
 }
