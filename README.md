@@ -42,6 +42,8 @@
 
 每次（含 PR）都跑 `patches/patches.sh check`：上游 tag 套上 `patches/` 必須和 `mcp/` 完全一致；上游同步成功後自動重產補丁並提交。
 
+**補丁只能經 PR 加**（擁有者決定 MP-265-1）：改 `mcp/`、跑 `patches/patches.sh generate`、開 PR 讓 CI 檢查後合併；不在 NAS 容器上改檔，容器內的改動不會進映像，下次部署就消失。
+
 手動強制發布：
 
 ```bash
@@ -61,6 +63,21 @@ PR 與 push 只跑測試，不發布。
 | `ghcr.io/jacobzong/xberg-core:core-<digest 前 12 碼>`（`:core`＝最新一份） | converter 目前釘住的官方 Xberg core | 原樣複製（`imagetools create`，不重建），digest 與官方相同 |
 
 由 `sync.yml` 的 `backup` job 在每天的 sync 之後執行；失敗不影響發布。fork 同步用 `.github/scripts/sync-fork.sh`：只快轉、不強推，上游刪掉的 tag 不跟著刪。它需要 repo secret `FORK_SYNC_TOKEN`（fine-grained token，只給這兩個 fork 的 Contents 讀寫）；沒設就跳過並留警告。
+
+### 上游備份保護規則（擁有者決定 MP-262-1）
+
+每次同步 fork 前，`.github/scripts/upstream-guard.sh` 拿「上游現在」和「fork 上次同步到的版本」比，任一條成立就停：
+
+| # | 規則 | 判斷 |
+|---|---|---|
+| 1 | 只接 fast-forward | fork 分支必須是上游新 head 的祖先（compare 為 `ahead`／`identical`） |
+| 2 | 歷史被改寫 | 同第 1 條；另外 filesystem-mcp 最新 release tag 必須是我們已合併 tag 的後代 |
+| 3 | tag 被刪或被移動 | fork 有、上游沒有＝被刪；同名但指向不同物件＝被移動 |
+| 4 | 一次縮水超過 30% | head 樹的檔案數或總位元組數少超過 30%（樹清單被截斷時也算） |
+| 5 | LICENSE 被改或刪 | 最上層 `LICENSE*`／`COPYING*` 的 blob 不同或不見 |
+| 6 | repo 下架、封存、轉私有 | API 回 404／451，或 `archived`、`disabled`、`private` |
+
+觸發後：fork 的分支與 tag 不動、xberg-core 鏡像只加不刪；開一張 label `upstream-guard` 的 issue（寫哪個上游、哪條、數字、run 連結），那輪 workflow 失敗、GitHub 寄信。只要還有開著的 `upstream-guard` issue，之後每天的 fork 同步都跳過；擁有者確認後關掉 issue，下一輪才恢復。上游只是暫時連不上不算觸發（label `upstream-unreachable`），連續第 3 天才當第 6 條處理。
 
 ### 官方下架時如何切到備份
 

@@ -14,6 +14,8 @@
 | `0007-read-auto-routing` | `read` 遇到 PDF、文件、影片時自動改用上面對應的工具 | `src/tools/read-route.ts` `src/tools/read.ts` `__tests__/read-route-locate.test.ts` |
 | `0008-register-tools` | 把新工具註冊進伺服器，更新工具數、長度上限、契約快照與 mcpb manifest | `src/tools/index.ts` `__tests__/tools.test.ts` `__tests__/contract.test.ts.snapshot` `mcpb/manifest.json` |
 
+補丁只能經 PR 加（擁有者決定 MP-265-1）：不在 NAS 容器上改檔。
+
 ## 指令
 
 ```bash

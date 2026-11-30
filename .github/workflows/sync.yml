@@ -172,6 +172,7 @@ jobs:
     permissions:
       contents: read
       packages: write
+      issues: write # upstream-guard issues
     steps:
       - uses: actions/checkout@v6
         with:
@@ -193,16 +194,63 @@ jobs:
           echo "official $digest -> $XBERG_MIRROR:core-$short $mirrored" | tee -a "$GITHUB_STEP_SUMMARY"
           [ "$mirrored" = "$digest" ] || echo "::warning::Mirror digest differs from the official one"
 
-      - name: Sync forks from upstream (fast-forward only, never forced)
+      # Owner decision MP-262-1: fast-forward only; stop on rewritten history, a deleted
+      # or moved tag, a >30% shrink, a changed LICENSE, or a repo that is gone. A stop
+      # keeps the backup as is and opens an `upstream-guard` issue; while any such
+      # issue is open, fork syncs stay off until the owner closes it.
+      - name: Guard and sync forks (fast-forward only, never forced)
         if: always()
         env:
-          GH_TOKEN: ${{ secrets.FORK_SYNC_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          FORK_SYNC_TOKEN: ${{ secrets.FORK_SYNC_TOKEN }}
         run: |
-          if [ -z "$GH_TOKEN" ]; then
-            echo "::warning::FORK_SYNC_TOKEN is not set; fork backups skipped."
+          run_url="$SOURCE_URL/actions/runs/$GITHUB_RUN_ID"
+          gh label create upstream-guard --color B60205 --description "Backup sync stopped; see README" 2>/dev/null || true
+          gh label create upstream-unreachable --color FBCA04 --description "Upstream could not be reached" 2>/dev/null || true
+          open_guard=$(gh issue list --state open --label upstream-guard --json number -q '.[].number' | tr '\n' ' ')
+          if [ -n "$open_guard" ]; then
+            echo "::warning::Fork backups paused: upstream-guard issue(s) open: $open_guard. Close after review to resume."
             exit 0
           fi
           status=0
-          .github/scripts/sync-fork.sh j0hanz/filesystem-mcp JacobZong/filesystem-mcp upstream-main || status=1
-          .github/scripts/sync-fork.sh xberg-io/xberg JacobZong/xberg main || status=1
+          while read -r -u 3 upstream fork branch merged; do
+            set +e; reasons=$(.github/scripts/upstream-guard.sh "$upstream" "$fork" "$branch" $merged); rc=$?; set -e
+            unreach="Upstream unreachable: $upstream"
+            if [ $rc -eq 3 ]; then
+              # Not a rule yet: retry tomorrow; the third day in a row counts as rule 6.
+              n=$(gh issue list --state open --search "\"$unreach\" in:title" --json number -q '.[0].number')
+              if [ -z "$n" ]; then
+                gh issue create --title "$unreach" --label upstream-unreachable --body "Day 1. $run_url"
+              else
+                gh issue comment "$n" --body "Still unreachable. $run_url"
+                days=$(( $(gh issue view "$n" --json comments -q '.comments | length') + 1 ))
+                [ "$days" -lt 3 ] || gh issue edit "$n" --add-label upstream-guard
+              fi
+              echo "::warning::$upstream unreachable; $fork not synced"
+              status=1; continue
+            fi
+            n=$(gh issue list --state open --search "\"$unreach\" in:title" --json number -q '.[0].number')
+            [ -z "$n" ] || gh issue close "$n" --comment "Reachable again. $run_url"
+            if [ $rc -ne 0 ]; then
+              {
+                echo "The backup sync of \`$upstream\` into \`$fork\` ($branch) stopped. The fork and its tags were left as they were."
+                echo
+                echo "Rules that fired (numbers as in README, 上游備份保護規則):"
+                echo "$reasons" | sed 's/^/- /'
+                echo
+                echo "Review, then close this issue to let the next nightly run resume. Run: $run_url"
+              } > "$RUNNER_TEMP/guard.md"
+              gh issue create --title "Backup guard stopped $upstream" --label upstream-guard --body-file "$RUNNER_TEMP/guard.md"
+              echo "::error::Backup guard stopped $upstream: $(echo "$reasons" | tr '\n' ';')"
+              status=1; continue
+            fi
+            if [ -z "$FORK_SYNC_TOKEN" ]; then
+              echo "::warning::FORK_SYNC_TOKEN is not set; $fork not synced."
+              continue
+            fi
+            GH_TOKEN=$FORK_SYNC_TOKEN .github/scripts/sync-fork.sh "$upstream" "$fork" "$branch" | tee -a "$GITHUB_STEP_SUMMARY" || status=1
+          done 3<<EOF
+          j0hanz/filesystem-mcp JacobZong/filesystem-mcp upstream-main $(cat upstream/filesystem-mcp.version)
+          xberg-io/xberg JacobZong/xberg main
+          EOF
           exit $status
