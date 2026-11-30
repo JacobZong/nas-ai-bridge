@@ -1,7 +1,6 @@
 # Document converter for the NAS file MCP: Xberg core, pinned by digest.
-# No Xberg source lives here. The daily sync workflow copies each upstream
-# ghcr.io/xberg-io/xberg:core build unchanged into ghcr.io/jacobzong/xberg-core
-# and bumps the digest below; it publishes only after the integration test passes.
+# No Xberg source lives here. The daily sync workflow bumps the digest below
+# only after the integration test passes against the new Xberg build.
 FROM ghcr.io/xberg-io/xberg:core@sha256:36b2612f5c17a62430d5b240ab1ee3b939c76f6a1ceea1c79cb06bbf69798a8b
 
 LABEL org.opencontainers.image.source="https://github.com/JacobZong/nas-ai-bridge" \

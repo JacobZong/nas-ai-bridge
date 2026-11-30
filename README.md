@@ -15,19 +15,11 @@
 | 路徑 | 內容 | 來源 |
 |---|---|---|
 | `mcp/` | filesystem-mcp 原始碼與我們的補丁（`read_pdf_pages`、`read_document`、`read_video_frames`、`locate`、`write_binary`、`read` 自動分流） | 上游 [j0hanz/filesystem-mcp](https://github.com/j0hanz/filesystem-mcp)（MIT），以 git subtree 保留完整歷史 |
-| `converter/` | 只有一個 Dockerfile，以 digest 釘住我們鏡像的 Xberg core（`ghcr.io/jacobzong/xberg-core`） | 上游 [xberg-io/xberg](https://github.com/xberg-io/xberg)（MIT），不複製原始碼 |
+| `converter/` | 只有一個 Dockerfile，以 digest 釘住 Xberg core | 上游 [xberg-io/xberg](https://github.com/xberg-io/xberg)（MIT），不複製原始碼 |
 | `deploy/nas/` | NAS 上的 compose、frpc 範本 | 密鑰只在 NAS 的 `.env`，見 `.env.example` |
 | `deploy/vultr/` | frps、限速、告警、品牌登入頁 | 密鑰只在 Vultr 主機 |
 | `tests/` | 兩個映像一起跑的整合測試 | |
 | `upstream/` | 目前合併到的上游版本 | 由自動流程更新 |
-| `.github/scripts/sync-fork.sh` | 把上游同步到我們的 fork（只快轉、不強推） | 由自動流程呼叫 |
-
-上游原始備份（只同步、不在上面改）：
-
-| Fork | 上游 | 同步到 |
-|---|---|---|
-| [JacobZong/filesystem-mcp](https://github.com/JacobZong/filesystem-mcp) | j0hanz/filesystem-mcp | 分支 `upstream-main`＋全部 tag（`main` 保留 2026-10 以前我們的舊補丁歷史） |
-| [JacobZong/xberg](https://github.com/JacobZong/xberg) | xberg-io/xberg | 分支 `main`＋全部 tag |
 
 ## 映像
 
@@ -35,7 +27,6 @@
 |---|---|
 | `ghcr.io/jacobzong/nas-ai-bridge-mcp:nas` | 檔案 MCP |
 | `ghcr.io/jacobzong/nas-ai-bridge-converter:nas` | 文件轉換器 |
-| `ghcr.io/jacobzong/xberg-core:core`、`:core-<digest 前 12 碼>` | 上游 Xberg core 的原樣鏡像（不重建），轉換器從這裡建 |
 
 `:nas` 永遠指向最新一次測試全過的建置；每次發布另推 `:nas-<commit>`，出問題時把 compose 改成上一個 commit 即可回退。
 
@@ -44,10 +35,9 @@
 每天 03:00（東京）：
 
 1. 上游 filesystem-mcp 有新版 → `git subtree pull` 合進 `mcp/`；有衝突就停下、不發布，並開一張 issue（同一版只開一張）列出衝突檔，提醒在 PR 裡手動合併。
-2. Xberg core 有新建置 → 用 `imagetools create` 原樣複製到 `ghcr.io/jacobzong/xberg-core`（`:core` 與 `:core-<短碼>`），再把 `converter/Dockerfile` 改釘到鏡像的 digest；上游讀不到就沿用已釘住的鏡像，不失敗。
+2. Xberg core 有新建置 → 更新 `converter/Dockerfile` 的 digest。
 3. 跑 `mcp/` 的完整測試，建兩個映像，用 `tests/` 把兩者一起跑整合測試。
 4. 全過且有變動才發布兩個映像並推回 `main`。
-5. 另一個 job 用 `.github/scripts/sync-fork.sh` 把兩個上游的 default branch 與 tag 同步到上面兩個 fork（需要 repo secret `FORK_SYNC_TOKEN`：fine-grained token，只給這兩個 fork 的 Contents 讀寫；沒設就跳過並留警告）。這個 job 失敗不影響發布。
 
 手動強制發布：
 
@@ -56,6 +46,25 @@ gh workflow run sync.yml -R JacobZong/nas-ai-bridge -f force_publish=true
 ```
 
 PR 與 push 只跑測試，不發布。
+
+## 上游備份（不進正式鏈路）
+
+正式鏈路一律用官方：`mcp/` 由官方 filesystem-mcp 原始碼加我們的補丁建置，converter `FROM ghcr.io/xberg-io/xberg:core@<digest>`。另外每天備份一份，只在官方下架時才用：
+
+| 備份 | 來源 | 內容 |
+|---|---|---|
+| [JacobZong/filesystem-mcp](https://github.com/JacobZong/filesystem-mcp) | j0hanz/filesystem-mcp | 分支 `upstream-main`＋全部 tag（`main` 是 2026-10 以前我們的舊補丁歷史，不動） |
+| [JacobZong/xberg](https://github.com/JacobZong/xberg) | xberg-io/xberg | 分支 `main`＋全部 tag |
+| `ghcr.io/jacobzong/xberg-core:core-<digest 前 12 碼>`（`:core`＝最新一份） | converter 目前釘住的官方 Xberg core | 原樣複製（`imagetools create`，不重建），digest 與官方相同 |
+
+由 `sync.yml` 的 `backup` job 在每天的 sync 之後執行；失敗不影響發布。fork 同步用 `.github/scripts/sync-fork.sh`：只快轉、不強推，上游刪掉的 tag 不跟著刪。它需要 repo secret `FORK_SYNC_TOKEN`（fine-grained token，只給這兩個 fork 的 Contents 讀寫）；沒設就跳過並留警告。
+
+### 官方下架時如何切到備份
+
+1. **Xberg 官方映像不見了**（converter 建不起來）：把 `converter/Dockerfile` 的 `FROM ghcr.io/xberg-io/xberg:core@<digest>` 改成 `FROM ghcr.io/jacobzong/xberg-core@<同一個 digest>`，開 PR 跑完測試再合併、`force_publish`。Xberg 不會再升級，自動流程讀不到官方新版時會略過這一步。
+2. **Xberg 官方原始碼也不見了、又需要新版**：從 `JacobZong/xberg` 用上游的 `docker/Dockerfile.core` 自己建（大型 Rust 專案，GitHub runner 上約需 1.5–3 小時，尚未實測），推到 `ghcr.io/jacobzong/xberg-core` 後照第 1 步改 `FROM`。
+3. **filesystem-mcp 官方 repo 不見了**：`mcp/` 已經有完整原始碼，照常能建置與發布；把 `sync.yml` 裡的 `j0hanz/filesystem-mcp` 換成 `JacobZong/filesystem-mcp`（release 改讀 tag），之後就只會停在備份的最後一版。
+4. **備份本身**：官方下架或改寫歷史時，備份停在最後一次正常同步的版本，不會被清掉。
 
 ## 部署
 
