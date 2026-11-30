@@ -32,6 +32,8 @@ env:
   MCP_IMAGE: ghcr.io/jacobzong/nas-ai-bridge-mcp
   CONVERTER_IMAGE: ghcr.io/jacobzong/nas-ai-bridge-converter
   SOURCE_URL: https://github.com/${{ github.repository }}
+  XBERG_UPSTREAM: ghcr.io/xberg-io/xberg:core
+  XBERG_MIRROR: ghcr.io/jacobzong/xberg-core
 
 jobs:
   sync:
@@ -40,6 +42,9 @@ jobs:
       - uses: actions/checkout@v6
         with:
           fetch-depth: 0
+
+      - name: Log in to GHCR
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
 
       - name: Pull upstream releases
         id: upstream
@@ -83,14 +88,25 @@ jobs:
             changed=true
           fi
 
-          new_digest=$(docker buildx imagetools inspect ghcr.io/xberg-io/xberg:core --format '{{json .Manifest}}' | jq -r .digest)
-          cur_digest=$(sed -n 's/^FROM ghcr.io\/xberg-io\/xberg:core@\(sha256:[0-9a-f]*\)$/\1/p' converter/Dockerfile)
-          echo "xberg core latest=$new_digest pinned=$cur_digest"
-          if [ -n "$new_digest" ] && [ "$new_digest" != "$cur_digest" ]; then
-            sed -i "s|^FROM ghcr.io/xberg-io/xberg:core@sha256:[0-9a-f]*$|FROM ghcr.io/xberg-io/xberg:core@$new_digest|" converter/Dockerfile
-            git add converter/Dockerfile
-            git commit -m "chore: bump Xberg core to $new_digest"
-            changed=true
+          # Xberg core: copy the upstream build into our own GHCR (same manifest, no rebuild)
+          # and build the converter from that copy, so a vanished upstream tag cannot break us.
+          # If upstream is unreachable, keep the copy we already pinned.
+          if up_digest=$(docker buildx imagetools inspect "$XBERG_UPSTREAM" --format '{{json .Manifest}}' | jq -re .digest); then
+            short=${up_digest#sha256:}; short=${short:0:12}
+            if ! docker buildx imagetools inspect "$XBERG_MIRROR:core-$short" >/dev/null 2>&1; then
+              docker buildx imagetools create -t "$XBERG_MIRROR:core" -t "$XBERG_MIRROR:core-$short" "$XBERG_UPSTREAM@$up_digest"
+            fi
+            new_digest=$(docker buildx imagetools inspect "$XBERG_MIRROR:core-$short" --format '{{json .Manifest}}' | jq -re .digest)
+            cur_digest=$(sed -n 's|^FROM .*xberg[^@]*@\(sha256:[0-9a-f]*\)$|\1|p' converter/Dockerfile)
+            echo "xberg core upstream=$up_digest mirror=$new_digest pinned=$cur_digest"
+            if [ "$new_digest" != "$cur_digest" ] || ! grep -q "^FROM $XBERG_MIRROR@" converter/Dockerfile; then
+              sed -i "s|^FROM .*xberg[^@]*@sha256:[0-9a-f]*$|FROM $XBERG_MIRROR@$new_digest|" converter/Dockerfile
+              git add converter/Dockerfile
+              git commit -m "chore: bump Xberg core to $up_digest (mirror $XBERG_MIRROR:core-$short)"
+              changed=true
+            fi
+          else
+            echo "::warning::Could not read $XBERG_UPSTREAM; keeping the pinned mirror digest."
           fi
           echo "changed=$changed" >> "$GITHUB_OUTPUT"
 
@@ -122,7 +138,6 @@ jobs:
       - name: Publish both images and push main
         if: github.ref == 'refs/heads/main' && (steps.upstream.outputs.changed == 'true' || inputs.force_publish)
         run: |
-          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
           sha=$(git rev-parse HEAD)
           for pair in "mcp-candidate $MCP_IMAGE" "converter-candidate $CONVERTER_IMAGE"; do
             set -- $pair
@@ -137,3 +152,25 @@ jobs:
             echo "- filesystem-mcp $(cat upstream/filesystem-mcp.version)"
             echo "- $(grep '^FROM' converter/Dockerfile)"
           } >> "$GITHUB_STEP_SUMMARY"
+
+  # Raw backups of both upstreams in our forks (JacobZong/filesystem-mcp, JacobZong/xberg).
+  # Never edited by hand; a failure here does not block publishing.
+  backup-forks:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      GH_TOKEN: ${{ secrets.FORK_SYNC_TOKEN }}
+    steps:
+      - uses: actions/checkout@v6
+      - name: Sync forks from upstream
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::warning::FORK_SYNC_TOKEN is not set; fork backups skipped."
+            exit 0
+          fi
+          status=0
+          .github/scripts/sync-fork.sh j0hanz/filesystem-mcp JacobZong/filesystem-mcp upstream-main || status=1
+          .github/scripts/sync-fork.sh xberg-io/xberg JacobZong/xberg main || status=1
+          exit $status
